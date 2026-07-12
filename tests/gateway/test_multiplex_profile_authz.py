@@ -127,6 +127,26 @@ def test_adapter_for_source_resolves_secondary_profile_adapter(monkeypatch):
     ) is default_adapter
 
 
+def test_active_non_default_profile_uses_own_primary_adapter(monkeypatch):
+    """A standalone named profile stores its adapter in ``self.adapters``.
+
+    Stamping that active profile name (for example on a Kanban notification)
+    must not misclassify it as a multiplex secondary profile and fail closed.
+    """
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    active_adapter = SimpleNamespace()
+    runner.adapters = {Platform.TELEGRAM: active_adapter}
+    runner._profile_adapters = {}
+    runner._active_profile_name = lambda: "ava"
+
+    assert runner._authorization_adapter(
+        Platform.TELEGRAM,
+        profile="ava",
+    ) is active_adapter
+
+
 def test_secondary_allowlist_dm_behavior_ignores_unauthorized(monkeypatch):
     """Unauthorized-DM behavior must read the secondary adapter's dm_policy."""
     runner, _default_adapter, secondary_adapter = _make_multiplex_runner(monkeypatch)

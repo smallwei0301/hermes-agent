@@ -1281,6 +1281,7 @@ CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_
 # ---------------------------------------------------------------------------
 
 _INITIALIZED_PATHS: set[str] = set()
+_INITIALIZED_IDENTITIES: dict[str, tuple[int, int]] = {}
 _INIT_LOCK = threading.RLock()
 _SQLITE_HEADER = b"SQLite format 3\x00"
 DEFAULT_BUSY_TIMEOUT_MS = 120_000
@@ -1292,6 +1293,49 @@ DEFAULT_BUSY_TIMEOUT_MS = 120_000
 # lock (the in-process _INIT_LOCK + idempotent init remain the backstop).
 _INIT_LOCK_TIMEOUT_SECONDS = 10.0
 _INIT_LOCK_POLL_SECONDS = 0.05
+
+# Normal mutations use a separate, board-scoped host lock. SQLite WAL already
+# serializes BEGIN IMMEDIATE, but a host mutex keeps separate Hermes processes
+# out of the transaction boundary entirely and makes that safety property
+# explicit/observable. Unlike the historical init lock, a timeout fails closed:
+# continuing without the mutation fence would defeat its purpose.
+_WRITE_LOCK_TIMEOUT_SECONDS = 30.0
+_WRITE_LOCK_POLL_SECONDS = 0.02
+
+
+class KanbanWriteLockTimeout(RuntimeError):
+    """A board mutation could not acquire its cross-process safety fence."""
+
+
+class KanbanWriteFenceUnavailable(RuntimeError):
+    """The DB identity needed for the host write fence could not be proven."""
+
+
+class KanbanWorkerMaintenanceRequired(RuntimeError):
+    """A worker found a board that must be initialized/repaired by its owner."""
+
+
+_OWNER_READY_MARKER_VERSION = 1
+_HELD_WRITE_FENCES: ContextVar[frozenset[str]] = ContextVar(
+    "kanban_held_write_fences", default=frozenset()
+)
+_FENCED_CONNECTIONS: ContextVar[frozenset[tuple[int, int, int]]] = ContextVar(
+    "kanban_fenced_connections", default=frozenset()
+)
+
+
+def _fenced_connection_key(conn: sqlite3.Connection) -> tuple[int, int, int]:
+    """Bind nested reuse to this connection, OS thread, and asyncio task."""
+    task_id = 0
+    try:
+        import asyncio
+
+        task = asyncio.current_task()
+        if task is not None:
+            task_id = id(task)
+    except RuntimeError:
+        pass
+    return (id(conn), threading.get_ident(), task_id)
 
 
 def _resolve_busy_timeout_ms() -> int:
@@ -1409,6 +1453,105 @@ def _cross_process_init_lock(path: Path):
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         finally:
             handle.close()
+
+
+def _connection_db_path(conn: sqlite3.Connection) -> Optional[Path]:
+    """Return the main on-disk DB path; fail closed if identity is unknown."""
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        raw = row[2] if row is not None else ""
+    except Exception as exc:
+        raise KanbanWriteFenceUnavailable(
+            "cannot resolve kanban DB path for cross-process write fence"
+        ) from exc
+    if raw == ":memory:":
+        return None
+    if not raw:
+        raise KanbanWriteFenceUnavailable(
+            "kanban DB has no on-disk path for cross-process write fence"
+        )
+    return Path(raw).resolve()
+
+
+@contextlib.contextmanager
+def _cross_process_write_lock_path(path: Path):
+    """Fail-closed host mutex for one board maintenance/mutation boundary."""
+    path = path.resolve()
+    key = str(path)
+    held = _HELD_WRITE_FENCES.get()
+    if key in held:
+        yield
+        return
+    lock_path = path.with_name(path.name + ".write.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    acquired = False
+    try:
+        deadline = time.monotonic() + _WRITE_LOCK_TIMEOUT_SECONDS
+        if _IS_WINDOWS:
+            import msvcrt
+
+            locking = getattr(msvcrt, "locking")
+            nb_lock = getattr(msvcrt, "LK_NBLCK")
+            while True:
+                try:
+                    handle.seek(0)
+                    locking(handle.fileno(), nb_lock, 1)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(_WRITE_LOCK_POLL_SECONDS)
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except (BlockingIOError, OSError):
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(_WRITE_LOCK_POLL_SECONDS)
+        if not acquired:
+            raise KanbanWriteLockTimeout(
+                f"kanban write lock for {path} not acquired within "
+                f"{_WRITE_LOCK_TIMEOUT_SECONDS:.1f}s"
+            )
+        token = _HELD_WRITE_FENCES.set(held | {key})
+        try:
+            yield
+        finally:
+            _HELD_WRITE_FENCES.reset(token)
+    finally:
+        try:
+            if acquired:
+                if _IS_WINDOWS:
+                    import msvcrt
+
+                    handle.seek(0)
+                    getattr(msvcrt, "locking")(
+                        handle.fileno(), getattr(msvcrt, "LK_UNLCK"), 1
+                    )
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
+@contextlib.contextmanager
+def _cross_process_write_lock(conn: sqlite3.Connection):
+    path = _connection_db_path(conn)
+    if path is None:
+        # A true in-memory DB has no cross-process identity and cannot be shared.
+        yield
+        return
+    with _cross_process_write_lock_path(path):
+        yield
 
 
 @contextlib.contextmanager
@@ -1678,6 +1821,46 @@ def _guard_existing_db_is_healthy(path: Path) -> None:
     raise KanbanDbCorruptError(resolved, backup, reason)
 
 
+def _owner_ready_marker_path(path: Path) -> Path:
+    return path.with_name(path.name + ".owner-ready")
+
+
+def _write_owner_ready_marker(path: Path, conn: sqlite3.Connection) -> None:
+    """Publish proof that owner integrity/init/migrations completed for this inode."""
+    payload = {
+        "version": _OWNER_READY_MARKER_VERSION,
+        "inode": path.stat().st_ino,
+        "schema_version": int(conn.execute("PRAGMA schema_version").fetchone()[0]),
+    }
+    marker = _owner_ready_marker_path(path)
+    tmp = marker.with_name(f"{marker.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, marker)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _worker_owner_marker_matches(path: Path, conn: sqlite3.Connection) -> bool:
+    """True only for the exact DB inode/schema initialized by an owner."""
+    try:
+        payload = json.loads(_owner_ready_marker_path(path).read_text(encoding="utf-8"))
+        return (
+            payload.get("version") == _OWNER_READY_MARKER_VERSION
+            and int(payload.get("inode", -1)) == path.stat().st_ino
+            and int(payload.get("schema_version", -1))
+            == int(conn.execute("PRAGMA schema_version").fetchone()[0])
+        )
+    except (OSError, ValueError, TypeError, json.JSONDecodeError, sqlite3.Error):
+        return False
+
+
 def connect(
     db_path: Optional[Path] = None,
     *,
@@ -1705,6 +1888,39 @@ def connect(
         path = db_path
     else:
         path = kanban_db_path(board=board)
+
+    # Dispatcher-spawned workers are data-plane clients, not board maintenance
+    # owners. They may use an existing initialized board, but must never run
+    # integrity probes, WAL activation/checkpoints, schema creation, or
+    # migrations during a fan-out burst. The dispatcher/owner prepares the
+    # board before spawning them.
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        try:
+            if not path.exists() or path.stat().st_size == 0:
+                raise KanbanWorkerMaintenanceRequired(
+                    f"kanban board {path} is missing or empty; owner maintenance required"
+                )
+        except OSError as exc:
+            raise KanbanWorkerMaintenanceRequired(
+                f"kanban board {path} is unavailable; owner maintenance required"
+            ) from exc
+        _validate_sqlite_header(path)
+        conn = _sqlite_connect(path)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA cell_size_check=ON")
+            if not _worker_owner_marker_matches(path, conn):
+                raise KanbanWorkerMaintenanceRequired(
+                    f"kanban board {path} owner readiness marker is missing or stale"
+                )
+            _INITIALIZED_PATHS.add(str(path.resolve()))
+            return conn
+        except Exception:
+            conn.close()
+            raise
     path.parent.mkdir(parents=True, exist_ok=True)
 
     # Fast path: once THIS process has initialized this path, the expensive
@@ -1718,24 +1934,41 @@ def connect(
     # (no schema/migration writes run), so skip it entirely and just open the
     # connection with WAL/pragmas under the cheap in-process _INIT_LOCK.
     resolved = str(path.resolve())
-    if resolved in _INITIALIZED_PATHS:
+    cached_identity = _INITIALIZED_IDENTITIES.get(resolved)
+    if resolved in _INITIALIZED_PATHS and cached_identity is not None:
         conn = _sqlite_connect(path)
         try:
-            conn.row_factory = sqlite3.Row
-            with _INIT_LOCK:
-                from hermes_state import apply_wal_with_fallback
-                apply_wal_with_fallback(conn, db_label=f"kanban.db ({path.name})")
-                conn.execute("PRAGMA synchronous=FULL")
-                conn.execute("PRAGMA wal_autocheckpoint=100")
-                conn.execute("PRAGMA foreign_keys=ON")
-                conn.execute("PRAGMA secure_delete=ON")
-                conn.execute("PRAGMA cell_size_check=ON")
+            current_identity = (
+                path.stat().st_ino,
+                int(conn.execute("PRAGMA schema_version").fetchone()[0]),
+            )
+            if current_identity == cached_identity:
+                conn.row_factory = sqlite3.Row
+                with _INIT_LOCK:
+                    from hermes_state import apply_wal_with_fallback
+                    apply_wal_with_fallback(conn, db_label=f"kanban.db ({path.name})")
+                    conn.execute("PRAGMA synchronous=FULL")
+                    conn.execute("PRAGMA wal_autocheckpoint=100")
+                    conn.execute("PRAGMA foreign_keys=ON")
+                    conn.execute("PRAGMA secure_delete=ON")
+                    conn.execute("PRAGMA cell_size_check=ON")
+                    if _worker_owner_marker_matches(path, conn):
+                        return conn
         except Exception:
             conn.close()
             raise
-        return conn
+        conn.close()
+        _INITIALIZED_PATHS.discard(resolved)
+        _INITIALIZED_IDENTITIES.pop(resolved, None)
 
-    with _cross_process_init_lock(path):
+    with _cross_process_init_lock(path), _cross_process_write_lock_path(path):
+        # Invalidate readiness while the owner probes/migrates. A worker that
+        # starts during maintenance fails closed; the marker is republished
+        # only after the exact inode/schema is ready.
+        try:
+            _owner_ready_marker_path(path).unlink()
+        except FileNotFoundError:
+            pass
         # Cheap byte-level check first — catches the #29507 TLS-overwrite shape
         # and other invalid-header cases without opening a sqlite connection.
         _validate_sqlite_header(path)
@@ -1777,7 +2010,12 @@ def connect(
                     # stale PRAGMA snapshots during gateway startup.
                     conn.executescript(SCHEMA_SQL)
                     _migrate_add_optional_columns(conn)
+                    _write_owner_ready_marker(path, conn)
                     _INITIALIZED_PATHS.add(resolved)
+                    _INITIALIZED_IDENTITIES[resolved] = (
+                        path.stat().st_ino,
+                        int(conn.execute("PRAGMA schema_version").fetchone()[0]),
+                    )
         except Exception:
             conn.close()
             raise
@@ -1844,6 +2082,7 @@ def init_db(
     # schema + migration pass unconditionally.
     with _INIT_LOCK:
         _INITIALIZED_PATHS.discard(resolved)
+        _INITIALIZED_IDENTITIES.pop(resolved, None)
     with contextlib.closing(connect(path)):
         pass
     return path
@@ -2305,42 +2544,36 @@ def _execute_boundary_with_retry(conn: sqlite3.Connection, sql: str) -> None:
 
 @contextlib.contextmanager
 def write_txn(conn: sqlite3.Connection):
-    """Context manager for an IMMEDIATE write transaction.
-
-    Use for any multi-statement write (creating a task + link, claiming a
-    task + recording an event, etc.).  A claim CAS inside this context is
-    atomic -- at most one concurrent writer can succeed.
-
-    The explicit ROLLBACK on exception is wrapped in try/except so that
-    a SQLite auto-rollback (which leaves no active transaction) does not
-    shadow the original exception with a spurious rollback error.
-    """
-    _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
-    try:
+    """Run one mutation behind the board's fail-closed host write fence."""
+    conn_key = _fenced_connection_key(conn)
+    fenced = _FENCED_CONNECTIONS.get()
+    if conn_key in fenced:
         yield conn
-    except Exception:
+        return
+    with _cross_process_write_lock(conn):
+        token = _FENCED_CONNECTIONS.set(fenced | {conn_key})
         try:
-            conn.execute("ROLLBACK")
-        except sqlite3.OperationalError:
-            # SQLite has already auto-rolled-back the transaction (typical
-            # under EIO, lock contention, or corruption). Nothing to undo;
-            # do not let this secondary failure shadow the real one.
-            pass
-        raise
-    else:
-        try:
-            _execute_boundary_with_retry(conn, "COMMIT")
-        except Exception:
-            # COMMIT exhausted retries with the txn still open; roll back so the
-            # connection isn't poisoned for the next BEGIN IMMEDIATE.
+            _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
             try:
-                conn.execute("ROLLBACK")
-            except sqlite3.OperationalError:
-                pass
-            raise
-        # Post-commit file-length check: header page_count must match actual file pages.
-        # A discrepancy means a torn-extend — raise now rather than silently corrupt.
-        _check_file_length_invariant(conn)
+                yield conn
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.OperationalError:
+                    pass
+                raise
+            else:
+                try:
+                    _execute_boundary_with_retry(conn, "COMMIT")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.OperationalError:
+                        pass
+                    raise
+                _check_file_length_invariant(conn)
+        finally:
+            _FENCED_CONNECTIONS.reset(token)
 
 
 # ---------------------------------------------------------------------------

@@ -7,6 +7,7 @@ the fix lands. No real DB is touched: a fake connection records and replays
 scripted boundary outcomes.
 """
 
+import contextlib
 import sqlite3
 
 import pytest
@@ -50,8 +51,14 @@ def _other():
 
 @pytest.fixture(autouse=True)
 def _no_file_check(monkeypatch):
-    # Isolate the boundary behaviour from the post-commit invariant.
+    # Isolate the boundary behaviour from the post-commit invariant and the
+    # host-file fence; this fake connection intentionally has no DB path.
     monkeypatch.setattr(kb, "_check_file_length_invariant", lambda conn: None)
+    monkeypatch.setattr(
+        kb,
+        "_cross_process_write_lock",
+        lambda conn: contextlib.nullcontext(),
+    )
 
 
 def test_retry_sleep_respects_floor(monkeypatch):

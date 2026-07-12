@@ -1493,6 +1493,87 @@ class TestQuickSnapshot:
         conn.close()
         assert len(rows) == 1
 
+    def test_restore_db_uses_sqlite_backup_with_live_wal_connection(self, hermes_home):
+        """Restore must not unlink a live WAL database out from under readers."""
+        from hermes_cli.backup import create_quick_snapshot, restore_quick_snapshot
+
+        db_path = hermes_home / "state.db"
+        live = sqlite3.connect(str(db_path))
+        live.execute("PRAGMA journal_mode=WAL")
+        snap_id = create_quick_snapshot(hermes_home=hermes_home)
+
+        live.execute("INSERT INTO sessions VALUES ('s2', 'new')")
+        live.commit()
+        assert restore_quick_snapshot(snap_id, hermes_home=hermes_home) is True
+
+        assert live.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        assert live.execute("SELECT id FROM sessions ORDER BY id").fetchall() == [("s1",)]
+        live.close()
+
+    def test_restore_rejects_corrupt_db_snapshot_without_touching_any_live_file(self, tmp_path):
+        """All DBs must pass preflight before restore writes any snapshot file."""
+        from hermes_cli.backup import restore_quick_snapshot
+
+        home = tmp_path / "home"
+        snap_id = "corrupt-db"
+        snap_dir = home / "state-snapshots" / snap_id
+        snap_dir.mkdir(parents=True)
+        (snap_dir / "config.yaml").write_text("snapshot-config", encoding="utf-8")
+        (snap_dir / "state.db").write_bytes(b"not a sqlite database")
+        (snap_dir / "manifest.json").write_text(
+            json.dumps({"files": {"config.yaml": 15, "state.db": 21}}), encoding="utf-8"
+        )
+        (home / "config.yaml").write_text("live-config", encoding="utf-8")
+
+        live = sqlite3.connect(str(home / "state.db"))
+        live.execute("CREATE TABLE sentinel(value TEXT)")
+        live.execute("INSERT INTO sentinel VALUES ('keep-me')")
+        live.commit()
+        live.close()
+
+        assert restore_quick_snapshot(snap_id, hermes_home=home) is False
+        assert (home / "config.yaml").read_text(encoding="utf-8") == "live-config"
+        check = sqlite3.connect(str(home / "state.db"))
+        assert check.execute("SELECT value FROM sentinel").fetchone()[0] == "keep-me"
+        assert check.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        check.close()
+
+    def test_restore_db_returns_when_destination_has_write_lock(self, tmp_path, monkeypatch):
+        """A destination write lock must fail boundedly, not deadlock restore."""
+        import threading
+        from hermes_cli import backup
+
+        monkeypatch.setattr(backup, "_DB_RESTORE_TIMEOUT_SECONDS", 0.2, raising=False)
+        src = tmp_path / "snapshot.db"
+        dst = tmp_path / "live.db"
+        for path, value in ((src, "snapshot"), (dst, "live")):
+            conn = sqlite3.connect(str(path))
+            conn.execute("CREATE TABLE sentinel(value TEXT)")
+            conn.execute("INSERT INTO sentinel VALUES (?)", (value,))
+            conn.commit()
+            conn.close()
+
+        locker = sqlite3.connect(str(dst))
+        locker.execute("BEGIN IMMEDIATE")
+        result = []
+        worker = threading.Thread(
+            target=lambda: result.append(backup._restore_db_snapshot(src, dst)),
+            daemon=True,
+        )
+        worker.start()
+        worker.join(timeout=1.0)
+        returned_while_locked = not worker.is_alive()
+        if worker.is_alive():
+            locker.rollback()
+            worker.join(timeout=2.0)
+        locker.close()
+
+        assert returned_while_locked, "restore waited indefinitely on destination write lock"
+        assert result == [False]
+        check = sqlite3.connect(str(dst))
+        assert check.execute("SELECT value FROM sentinel").fetchone()[0] == "live"
+        check.close()
+
     def test_restore_nonexistent(self, hermes_home):
         from hermes_cli.backup import restore_quick_snapshot
         assert restore_quick_snapshot("nonexistent", hermes_home=hermes_home) is False

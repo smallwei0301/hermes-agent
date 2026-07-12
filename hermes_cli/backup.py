@@ -276,6 +276,68 @@ def _safe_copy_db(src: Path, dst: Path) -> bool:
             return False
 
 
+_DB_RESTORE_TIMEOUT_SECONDS = 5.0
+
+
+def _validate_db_snapshot(src: Path) -> bool:
+    """Return whether ``src`` is a readable, internally consistent SQLite DB."""
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+        result = conn.execute("PRAGMA quick_check").fetchone()
+        if result and result[0] == "ok":
+            return True
+        logger.error(
+            "SQLite snapshot integrity check failed for %s: %s",
+            src,
+            result[0] if result else "no result",
+        )
+    except Exception as exc:
+        logger.error("SQLite snapshot validation failed for %s: %s", src, exc)
+    finally:
+        if conn is not None:
+            conn.close()
+    return False
+
+
+def _restore_db_snapshot(src: Path, dst: Path) -> bool:
+    """Restore a validated SQLite snapshot without replacing its live inode."""
+    if not _validate_db_snapshot(src):
+        return False
+
+    source_conn = None
+    dest_conn = None
+    try:
+        source_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+        # Do not let sqlite3.connect's busy timeout hide inside backup()'s own
+        # retry loop. The progress callback below owns the bounded deadline.
+        dest_conn = sqlite3.connect(str(dst), timeout=0.0)
+        deadline = time.monotonic() + _DB_RESTORE_TIMEOUT_SECONDS
+
+        def _abort_after_deadline(status: int, remaining: int, total: int) -> None:
+            del status, remaining, total
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"destination remained locked for {_DB_RESTORE_TIMEOUT_SECONDS:g}s"
+                )
+
+        source_conn.backup(
+            dest_conn,
+            pages=64,
+            progress=_abort_after_deadline,
+            sleep=0.05,
+        )
+        return True
+    except Exception as exc:
+        logger.error("SQLite snapshot restore failed for %s: %s", src, exc)
+        return False
+    finally:
+        if dest_conn is not None:
+            dest_conn.close()
+        if source_conn is not None:
+            source_conn.close()
+
+
 # ---------------------------------------------------------------------------
 # Backup
 # ---------------------------------------------------------------------------
@@ -951,6 +1013,24 @@ def restore_quick_snapshot(
     with open(manifest_path, encoding="utf-8") as f:
         meta = json.load(f)
 
+    # Validate every in-scope SQLite snapshot before writing any destination.
+    # This prevents a corrupt DB late in the manifest from leaving config or
+    # earlier databases partially restored while the overall operation fails.
+    for rel in meta.get("files", {}):
+        src = snap_dir / rel
+        try:
+            src.resolve().relative_to(snap_dir.resolve())
+        except ValueError:
+            continue
+        dst = home / rel
+        try:
+            dst.resolve().relative_to(home.resolve())
+        except ValueError:
+            continue
+        if src.is_file() and dst.suffix == ".db" and not _validate_db_snapshot(src):
+            logger.error("Snapshot restore aborted before writes: invalid database %s", rel)
+            return False
+
     restored = 0
     for rel in meta.get("files", {}):
         # Security: reject absolute paths and traversals in manifest entries
@@ -975,11 +1055,8 @@ def restore_quick_snapshot(
 
         try:
             if dst.suffix == ".db":
-                # Atomic-ish replace for databases
-                tmp = dst.parent / f".{dst.name}.snap_restore"
-                shutil.copy2(src, tmp)
-                dst.unlink(missing_ok=True)
-                shutil.move(str(tmp), str(dst))
+                if not _restore_db_snapshot(src, dst):
+                    continue
             else:
                 shutil.copy2(src, dst)
             restored += 1

@@ -1914,6 +1914,62 @@ def connect(
     else:
         path = kanban_db_path(board=board)
 
+    # A permanent writer requirement changes only the activated board's
+    # data-plane behavior. Non-owner callers must not pass through any owner
+    # path below: those paths may probe integrity, activate/checkpoint WAL,
+    # migrate schema, or open the now-tombstoned legacy write lock. The writer
+    # owner retains the official initialization path unchanged.
+    resolved_path = Path(path).expanduser().resolve()
+    try:
+        from hermes_cli import kanban_writer as _kanban_writer
+    except ImportError:
+        _kanban_writer = None
+    if (
+        _kanban_writer is not None
+        and _kanban_writer.is_writer_required(resolved_path)
+        and not _kanban_writer.is_writer_owner(resolved_path)
+    ):
+        # Presence of the permanent marker is authority to fail closed. This
+        # validates both its exact DB identity and the private legacy-lock
+        # tombstone; malformed artifacts never fall back to normal connect().
+        _kanban_writer._validate_requirement(resolved_path)
+        try:
+            if not resolved_path.exists() or resolved_path.stat().st_size == 0:
+                raise KanbanWorkerMaintenanceRequired(
+                    f"kanban board {resolved_path} is missing or empty; "
+                    "writer-owner maintenance required"
+                )
+        except OSError as exc:
+            raise KanbanWorkerMaintenanceRequired(
+                f"kanban board {resolved_path} is unavailable; "
+                "writer-owner maintenance required"
+            ) from exc
+        _validate_sqlite_header(resolved_path)
+        busy_timeout_ms = _resolve_busy_timeout_ms()
+        conn = sqlite3.connect(
+            f"{resolved_path.as_uri()}?mode=ro",
+            uri=True,
+            isolation_level=None,
+            timeout=busy_timeout_ms / 1000.0,
+        )
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            conn.execute("PRAGMA query_only=1")
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA cell_size_check=ON")
+            if not _worker_owner_marker_matches(resolved_path, conn):
+                raise KanbanWorkerMaintenanceRequired(
+                    f"kanban board {resolved_path} owner readiness marker is "
+                    "missing or stale"
+                )
+            return conn
+        except Exception:
+            conn.close()
+            raise
+
     # Dispatcher-spawned workers are data-plane clients, not board maintenance
     # owners. They may use an existing initialized board, but must never run
     # integrity probes, WAL activation/checkpoints, schema creation, or

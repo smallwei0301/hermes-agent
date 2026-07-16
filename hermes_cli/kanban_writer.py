@@ -17,6 +17,7 @@ import argparse
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import hashlib
 import hmac
 import inspect
@@ -33,7 +34,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 # ``python -m hermes_cli.kanban_writer`` normally executes this file as
 # ``__main__``.  Register that exact module object under its canonical name
@@ -148,6 +149,119 @@ OWNER_ONLY_DML_HELPERS = (
 )
 MAINTENANCE_DML_FUNCTIONS = ("_migrate_add_optional_columns",)
 DYNAMIC_SQL_FUNCTIONS: tuple[str, ...] = ()
+
+# Task 3A deliberately routes only canonical DML operations without
+# process-local hooks, spawning, signalling, PID handling, or filesystem
+# cleanup. Mixed composites remain local (and therefore fail against an
+# activated query-only connection) until their side effects are split from
+# narrow writer-owned mutations in a later task.
+SAFE_CANONICAL_RPC_MUTATIONS = (
+    "create_task",
+    "assign_task",
+    "link_tasks",
+    "unlink_tasks",
+    "add_comment",
+    "add_attachment",
+    "edit_completed_task_result",
+    "set_workspace_path",
+    "set_branch_name",
+    "add_notify_sub",
+    "remove_notify_sub",
+    "claim_unseen_events_for_sub",
+    "advance_notify_cursor",
+    "rewind_notify_cursor",
+)
+
+
+def _bounded_runtime_identity(value: str | None, *, fallback: str, field: str) -> str:
+    identity = value if value is not None else fallback
+    if not identity or len(identity) > 128:
+        raise WriterProtocolError(f"invalid runtime {field}")
+    return identity
+
+
+def route_canonical_mutation(function: Callable[..., Any]) -> Callable[..., Any]:
+    """Route one safe canonical mutation for activated non-owner callers."""
+    signature = inspect.signature(function)
+
+    @functools.wraps(function)
+    def routed(conn: sqlite3.Connection, *args: Any, **kwargs: Any) -> Any:
+        db_path = kb._connection_db_path(conn)
+        if (
+            db_path is None
+            or is_writer_owner(db_path)
+            or not is_writer_required(db_path)
+        ):
+            return function(conn, *args, **kwargs)
+
+        # Requirement/tombstone validation occurs before reading readiness. A
+        # malformed activated board must never fall through to physical DML.
+        _validate_requirement(db_path)
+        bound = signature.bind(conn, *args, **kwargs)
+        payload: dict[str, Any] = {}
+        for name, value in bound.arguments.items():
+            if name == "conn":
+                continue
+            parameter = signature.parameters[name]
+            if parameter.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            ):
+                raise WriterProtocolError(
+                    f"RPC mutation {function.__name__} has unsupported variadic arguments"
+                )
+            payload[name] = value
+
+        ready_value = _loads(
+            _read_private_text(
+                writer_ready_path(db_path), label="writer readiness"
+            )
+        )
+        if not isinstance(ready_value, dict):
+            raise WriterUnavailableError("invalid writer readiness")
+        board = _bounded_runtime_identity(
+            ready_value.get("board")
+            if type(ready_value.get("board")) is str
+            else None,
+            fallback=db_path.parent.name,
+            field="board",
+        )
+        explicit_profile = os.environ.get("HERMES_PROFILE")
+        if explicit_profile is None:
+            try:
+                from .profiles import get_active_profile_name
+
+                explicit_profile = get_active_profile_name()
+            except (ImportError, OSError, ValueError):
+                explicit_profile = None
+        profile = _bounded_runtime_identity(
+            explicit_profile, fallback="default", field="profile"
+        )
+        source = _bounded_runtime_identity(
+            os.environ.get("HERMES_KANBAN_SOURCE"),
+            fallback="runtime",
+            field="source",
+        )
+        client = KanbanWriterClient(
+            db_path,
+            board=board,
+            actor_profile=profile,
+            source=source,
+        )
+        return client.mutate(function.__name__, payload)
+
+    return routed
+
+
+def install_safe_canonical_routes(module: Any) -> None:
+    """Install the explicitly reviewed Task 3A wrappers exactly once."""
+    for name in SAFE_CANONICAL_RPC_MUTATIONS:
+        function = getattr(module, name)
+        if getattr(function, "__kanban_writer_routed__", False):
+            continue
+        routed = route_canonical_mutation(function)
+        setattr(routed, "__kanban_writer_routed__", True)
+        setattr(module, name, routed)
 
 
 def _resolved(db_path: Path | str) -> Path:
@@ -973,6 +1087,13 @@ def install_legacy_lock_tombstone(
     ) as handoff:
         handoff.commit()
     return legacy_write_lock_path(db_path)
+
+
+# Install only after this module and kanban_db have both finished defining the
+# routing primitives. connect() imports this module before returning a caller
+# connection, while writer-owner execution sees the same wrapped objects and
+# takes the local owner branch without recursive RPC.
+install_safe_canonical_routes(kb)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -468,6 +468,84 @@ def _recv_exact(peer: socket.socket, size: int) -> bytes:
     return b"".join(chunks)
 
 
+def test_all_declared_safe_canonical_mutations_route_through_rpc(
+    writer_process: tuple[Path, subprocess.Popen[str]],
+) -> None:
+    db_path, _ = writer_process
+    with kb.connect(db_path) as conn:
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        parent = kb.create_task(
+            conn,
+            title="safe-parent",
+            created_by="default",
+        )
+        child = kb.create_task(conn, title="safe-child", created_by="default")
+        assert kb.assign_task(conn, child, "ava") is True
+        kb.link_tasks(conn, parent, child)
+        assert kb.unlink_tasks(conn, parent, child) is True
+        assert kb.add_comment(conn, child, "default", "comment") > 0
+        assert kb.add_attachment(
+            conn,
+            child,
+            filename="proof.txt",
+            stored_path="/tmp/proof.txt",
+            content_type="text/plain",
+            size=5,
+            uploaded_by="default",
+        ) > 0
+        assert kb.edit_completed_task_result(
+            conn, parent, result="done", summary="summary", metadata={"ok": True}
+        ) is False
+        kb.set_workspace_path(conn, child, Path("/tmp/worktree"))
+        kb.set_branch_name(conn, child, "feature/safe-routing")
+        kb.add_notify_sub(
+            conn,
+            task_id=child,
+            platform="telegram",
+            chat_id="123",
+            notifier_profile="default",
+        )
+        old_cursor, claimed_cursor, events = kb.claim_unseen_events_for_sub(
+            conn,
+            task_id=child,
+            platform="telegram",
+            chat_id="123",
+        )
+        assert type(old_cursor) is int
+        assert type(claimed_cursor) is int
+        assert all(isinstance(event, kb.Event) for event in events)
+        kb.advance_notify_cursor(
+            conn,
+            task_id=child,
+            platform="telegram",
+            chat_id="123",
+            new_cursor=claimed_cursor,
+        )
+        assert kb.rewind_notify_cursor(
+            conn,
+            task_id=child,
+            platform="telegram",
+            chat_id="123",
+            claimed_cursor=claimed_cursor,
+            old_cursor=old_cursor,
+        ) is True
+        assert kb.remove_notify_sub(
+            conn,
+            task_id=child,
+            platform="telegram",
+            chat_id="123",
+        ) is True
+
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as check:
+        routed = {
+            row[0]
+            for row in check.execute(
+                "SELECT DISTINCT operation FROM kanban_writer_requests"
+            )
+        }
+    assert routed == set(writer.SAFE_CANONICAL_RPC_MUTATIONS)
+
+
 def test_readiness_is_published_only_after_requirement_socket_token_and_db_identity(
     tmp_path: Path,
 ) -> None:

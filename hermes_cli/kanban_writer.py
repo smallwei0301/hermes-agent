@@ -114,7 +114,7 @@ RPC_MUTATIONS = (
     "heartbeat_claim",
     "release_stale_claims",
     "reclaim_task",
-    "complete_task",
+    "_complete_task_mutation",
     "edit_completed_task_result",
     "block_task",
     "promote_task",
@@ -126,7 +126,13 @@ RPC_MUTATIONS = (
     "delete_task",
     "set_workspace_path",
     "set_branch_name",
+    "schedule_task",
     "heartbeat_worker",
+    "_set_worker_pid",
+    "_assign_default_assignee",
+    "_record_respawn_guarded",
+    "_record_spawn_failure",
+    "_record_scratch_tip_event",
     "enforce_max_runtime",
     "detect_stale_running",
     "detect_crashed_workers",
@@ -139,16 +145,33 @@ RPC_MUTATIONS = (
 )
 OWNER_ONLY_DML_HELPERS = (
     "_append_event",
+    "_claim_task_mutation",
     "_end_run",
     "_synthesize_ended_run",
     "_defer_reclaim_for_live_worker",
     "_record_task_failure",
-    "_set_worker_pid",
     "_clear_failure_counter",
-    "_dispatch_once_locked",
 )
 MAINTENANCE_DML_FUNCTIONS = ("_migrate_add_optional_columns",)
-DYNAMIC_SQL_FUNCTIONS: tuple[str, ...] = ()
+DYNAMIC_SQL_FUNCTIONS = (
+    "_execute_boundary_with_retry",
+    "_find_missing_parents",
+    "_rebuild_drifted_tables",
+    "_scan_prose_for_phantom_ids",
+    "_sqlite_connect",
+    "_table_has_drifted",
+    "_verify_created_cards",
+    "block_task",
+    "connect",
+    "create_task",
+    "decompose_triage_task",
+    "latest_summaries",
+    "list_runs",
+    "list_tasks",
+    "schedule_task",
+    "specify_triage_task",
+    "unseen_events_for_sub",
+)
 
 # Task 3A deliberately routes only canonical DML operations without
 # process-local hooks, spawning, signalling, PID handling, or filesystem
@@ -156,15 +179,24 @@ DYNAMIC_SQL_FUNCTIONS: tuple[str, ...] = ()
 # activated query-only connection) until their side effects are split from
 # narrow writer-owned mutations in a later task.
 SAFE_CANONICAL_RPC_MUTATIONS = (
+    "_assign_default_assignee",
+    "_complete_task_mutation",
+    "_record_respawn_guarded",
+    "_record_scratch_tip_event",
+    "_record_spawn_failure",
+    "_set_worker_pid",
+    "claim_task",
     "create_task",
     "assign_task",
     "link_tasks",
     "unlink_tasks",
     "add_comment",
     "add_attachment",
+    "recompute_ready",
     "edit_completed_task_result",
     "set_workspace_path",
     "set_branch_name",
+    "schedule_task",
     "add_notify_sub",
     "remove_notify_sub",
     "claim_unseen_events_for_sub",
@@ -598,12 +630,18 @@ def _same_uid(peer: socket.socket) -> bool:
 
 
 def _error_response(exc: BaseException, request_id: str = "") -> dict[str, Any]:
-    return {
+    response: dict[str, Any] = {
         "request_id": request_id,
         "ok": False,
         "error_type": type(exc).__name__,
         "error": str(exc)[:2000],
     }
+    if isinstance(exc, kb.HallucinatedCardsError):
+        response["error_details"] = {
+            "phantom": list(getattr(exc, "phantom")),
+            "completing_task_id": getattr(exc, "completing_task_id"),
+        }
+    return response
 
 
 class KanbanWriterService:
@@ -879,6 +917,20 @@ class KanbanWriterClient:
                 if response.get("ok") is not True:
                     error_type = str(response.get("error_type") or "WriterProtocolError")
                     message = str(response.get("error") or "writer mutation failed")
+                    if error_type == "HallucinatedCardsError":
+                        details = response.get("error_details")
+                        if (
+                            not isinstance(details, dict)
+                            or not isinstance(details.get("phantom"), list)
+                            or not all(type(item) is str for item in details["phantom"])
+                            or type(details.get("completing_task_id")) is not str
+                        ):
+                            raise WriterProtocolError(
+                                "invalid HallucinatedCardsError response"
+                            )
+                        raise kb.HallucinatedCardsError(
+                            details["phantom"], details["completing_task_id"]
+                        )
                     errors: dict[str, type[WriterError]] = {
                         "WriterAuthenticationError": WriterAuthenticationError,
                         "WriterProtocolError": WriterProtocolError,

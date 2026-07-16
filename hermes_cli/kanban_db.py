@@ -3689,7 +3689,7 @@ def recompute_ready(
 # Claim / complete / block
 # ---------------------------------------------------------------------------
 
-def claim_task(
+def _claim_task_mutation(
     conn: sqlite3.Connection,
     task_id: str,
     *,
@@ -3801,13 +3801,31 @@ def claim_task(
             run_id=run_id,
         )
         claimed = get_task(conn, task_id)
-    _fire_kanban_lifecycle_hook(
-        "kanban_task_claimed",
-        task_id,
-        board=get_current_board(),
-        assignee=claimed.assignee if claimed else None,
-        run_id=run_id,
+    return claimed
+
+
+def claim_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    ttl_seconds: Optional[int] = None,
+    claimer: Optional[str] = None,
+) -> Optional[Task]:
+    """Claim through the canonical mutation path; fire hook only in caller."""
+    claimed = _claim_task_mutation(
+        conn, task_id, ttl_seconds=ttl_seconds, claimer=claimer
     )
+    if claimed is None:
+        return None
+    db_path = _connection_db_path(conn)
+    if db_path is None or not _single_writer_owns_path(db_path):
+        _fire_kanban_lifecycle_hook(
+            "kanban_task_claimed",
+            task_id,
+            board=get_current_board(),
+            assignee=claimed.assignee,
+            run_id=claimed.current_run_id,
+        )
     return claimed
 
 
@@ -4295,7 +4313,7 @@ class HallucinatedCardsError(ValueError):
         )
 
 
-def complete_task(
+def _complete_task_mutation(
     conn: sqlite3.Connection,
     task_id: str,
     *,
@@ -4304,7 +4322,7 @@ def complete_task(
     metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None,
     expected_run_id: Optional[int] = None,
-) -> bool:
+) -> dict[str, Any]:
     """Transition ``running|ready -> done`` and record ``result``.
 
     Accepts a task that is merely ``ready`` too, so a manual CLI
@@ -4358,7 +4376,11 @@ def complete_task(
                         ),
                     },
                 )
-            raise HallucinatedCardsError(phantom_cards, task_id)
+            return {
+                "completed": False,
+                "run_id": None,
+                "phantom_cards": phantom_cards,
+            }
     else:
         verified_cards = []
 
@@ -4399,7 +4421,7 @@ def complete_task(
                 (result, now, task_id, int(expected_run_id)),
             )
         if cur.rowcount != 1:
-            return False
+            return {"completed": False, "run_id": None}
         run_id = _end_run(
             conn, task_id,
             outcome="completed", status="done",
@@ -4474,17 +4496,50 @@ def complete_task(
     # just tracks "is there a current pathology the breaker should
     # care about", and a success resets that question.
     _clear_failure_counter(conn, task_id)
-    # Recompute ready status for dependents (separate txn so children see done).
+    # Recompute ready status for dependents inside the writer request.
     recompute_ready(conn)
-    # Clean up the scratch workspace and any stale tmux session for the worker.
-    _cleanup_workspace(conn, task_id)
     _done_task = get_task(conn, task_id)
+    return {
+        "completed": True,
+        "run_id": run_id,
+        "assignee": _done_task.assignee if _done_task else None,
+    }
+
+
+def complete_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    result: Optional[str] = None,
+    summary: Optional[str] = None,
+    metadata: Optional[dict] = None,
+    created_cards: Optional[Iterable[str]] = None,
+    expected_run_id: Optional[int] = None,
+) -> bool:
+    """Complete through the writer, then run caller-local effects once."""
+    outcome = _complete_task_mutation(
+        conn,
+        task_id,
+        result=result,
+        summary=summary,
+        metadata=metadata,
+        created_cards=created_cards,
+        expected_run_id=expected_run_id,
+    )
+    phantom_cards = outcome.get("phantom_cards")
+    if isinstance(phantom_cards, list) and phantom_cards:
+        raise HallucinatedCardsError(phantom_cards, task_id)
+    if not outcome["completed"]:
+        return False
+    # Filesystem/tmux cleanup and lifecycle hooks intentionally stay outside
+    # the writer transaction and execute only in the initiating process.
+    _cleanup_workspace(conn, task_id)
     _fire_kanban_lifecycle_hook(
         "kanban_task_completed",
         task_id,
         board=get_current_board(),
-        assignee=_done_task.assignee if _done_task else None,
-        run_id=run_id,
+        assignee=outcome.get("assignee"),
+        run_id=outcome.get("run_id"),
         summary=(summary if summary is not None else result),
     )
     return True
@@ -4762,6 +4817,20 @@ def _mark_scratch_tip_shown() -> None:
         pass
 
 
+def _record_scratch_tip_event(
+    conn: sqlite3.Connection,
+    task_id: str,
+) -> None:
+    """Persist the scratch-workspace tip event in the writer."""
+    with write_txn(conn):
+        _append_event(
+            conn,
+            task_id,
+            "tip_scratch_workspace",
+            {"message": _SCRATCH_TIP_MESSAGE},
+        )
+
+
 def _maybe_emit_scratch_tip(
     conn: sqlite3.Connection,
     task_id: str,
@@ -4779,11 +4848,7 @@ def _maybe_emit_scratch_tip(
         return
     try:
         _log.warning("kanban: %s (task %s)", _SCRATCH_TIP_MESSAGE, task_id)
-        with write_txn(conn):
-            _append_event(
-                conn, task_id, "tip_scratch_workspace",
-                {"message": _SCRATCH_TIP_MESSAGE},
-            )
+        _record_scratch_tip_event(conn, task_id)
     except Exception:
         # Best-effort — never block the spawn loop over a help message.
         pass
@@ -7267,6 +7332,39 @@ def has_spawnable_review(conn: sqlite3.Connection) -> bool:
     return False
 
 
+def _assign_default_assignee(
+    conn: sqlite3.Connection,
+    task_id: str,
+    assignee: str,
+) -> bool:
+    """Persist dispatcher fallback assignment and its audit event."""
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET assignee = ? WHERE id = ? "
+            "AND (assignee IS NULL OR assignee = '')",
+            (assignee, task_id),
+        )
+        if cur.rowcount != 1:
+            return False
+        _append_event(
+            conn,
+            task_id,
+            "assigned",
+            {"assignee": assignee, "source": "kanban.default_assignee"},
+        )
+    return True
+
+
+def _record_respawn_guarded(
+    conn: sqlite3.Connection,
+    task_id: str,
+    reason: str,
+) -> None:
+    """Persist a caller-computed respawn guard decision."""
+    with write_txn(conn):
+        _append_event(conn, task_id, "respawn_guarded", {"reason": reason})
+
+
 def dispatch_once(
     conn: sqlite3.Connection,
     *,
@@ -7496,19 +7594,11 @@ def _dispatch_once_locked(
                 # 'assigned' event so the board state matches what just happened.
                 if not dry_run:
                     try:
-                        with write_txn(conn):
-                            conn.execute(
-                                "UPDATE tasks SET assignee = ? WHERE id = ? "
-                                "AND (assignee IS NULL OR assignee = '')",
-                                (_default_assignee, row["id"]),
-                            )
-                            _append_event(
-                                conn, row["id"], "assigned",
-                                {
-                                    "assignee": _default_assignee,
-                                    "source": "kanban.default_assignee",
-                                },
-                            )
+                        if not _assign_default_assignee(
+                            conn, row["id"], _default_assignee
+                        ):
+                            result.skipped_unassigned.append(row["id"])
+                            continue
                     except Exception:
                         _log.debug(
                             "kanban dispatch: failed to apply default_assignee=%r "
@@ -7573,11 +7663,7 @@ def _dispatch_once_locked(
             # skipped when reading `hermes kanban tail` — without
             # this the task appears stuck in ready with no diagnosis.
             if not dry_run:
-                with write_txn(conn):
-                    _append_event(
-                        conn, row["id"], "respawn_guarded",
-                        {"reason": guard_reason},
-                    )
+                _record_respawn_guarded(conn, row["id"], guard_reason)
             continue
         if dry_run:
             result.spawned.append((row["id"], row_assignee, ""))

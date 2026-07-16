@@ -212,10 +212,46 @@ def test_complete_hook_executes_once_in_caller_not_writer_process(
     with kb.connect(db_path) as conn:
         assert kb.complete_task(conn, task_id, result="done") is True
 
-    assert observed == [(os.getpid(), "task_completed", task_id)]
+    assert observed == [(os.getpid(), "kanban_task_completed", task_id)]
     assert observed[0][0] != process.pid
     row = _ledger_writer_for_operation(db_path, "_complete_task_mutation")
     assert row == process.pid
+
+
+def test_activated_complete_preserves_hallucinated_cards_error_and_audit(
+    writer_process: tuple[Path, subprocess.Popen[str]],
+) -> None:
+    db_path, _ = writer_process
+    client = writer.KanbanWriterClient(
+        db_path, board="tour-platform", actor_profile="ava", source="worker"
+    )
+    task_id = client.mutate(
+        "create_task",
+        {"title": "phantom-audit", "assignee": "ava"},
+        request_id="phantom-create",
+    )
+    phantom = "t_deadbeefcafe"
+    with kb.connect(db_path) as conn:
+        with pytest.raises(kb.HallucinatedCardsError) as caught:
+            kb.complete_task(
+                conn,
+                task_id,
+                summary="claimed phantom",
+                created_cards=[phantom],
+            )
+        assert caught.value.phantom == [phantom]
+        assert caught.value.completing_task_id == task_id
+        task = kb.get_task(conn, task_id)
+        assert task is not None and task.status == "ready"
+        kinds = [
+            row["kind"]
+            for row in conn.execute(
+                "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id",
+                (task_id,),
+            )
+        ]
+        assert "completion_blocked_hallucination" in kinds
+        assert "completed" not in kinds
 
 
 def test_dispatch_spawn_executes_once_in_caller_while_cas_mutations_use_writer(
@@ -232,11 +268,14 @@ def test_dispatch_spawn_executes_once_in_caller_while_cas_mutations_use_writer(
     )
     calls: list[tuple[int, str]] = []
 
-    def spawn(task, _workspace_path, _board):
+    def spawn(task, _workspace_path, board=None):
+        assert board == "tour-platform"
         calls.append((os.getpid(), task.id))
         return 424242
 
     monkeypatch.setattr(kb, "reap_worker_zombies", lambda: None)
+    monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: True)
+    monkeypatch.setattr(kb, "kanban_db_path", lambda board=None: db_path)
     monkeypatch.setattr(kb, "release_stale_claims", lambda conn: [])
     monkeypatch.setattr(kb, "detect_stale_running", lambda conn, **kwargs: [])
     monkeypatch.setattr(kb, "detect_crashed_workers", lambda conn: [])
@@ -250,7 +289,9 @@ def test_dispatch_spawn_executes_once_in_caller_while_cas_mutations_use_writer(
             max_in_progress=1,
         )
 
-    assert [row[0] for row in result.spawned] == [task_id]
+    assert [row[0] for row in result.spawned] == [task_id], (
+        f"result={result!r} calls={calls!r}"
+    )
     assert calls == [(os.getpid(), task_id)]
     assert calls[0][0] != process.pid
     with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
@@ -379,8 +420,12 @@ def test_every_runtime_dml_function_is_rpc_entrypoint_or_owner_only_closed_helpe
     assert rpc.isdisjoint(owner_only)
     assert rpc.isdisjoint(maintenance)
     assert owner_only.isdisjoint(maintenance)
-    assert static_dml == rpc | owner_only | maintenance
-    assert dynamic_sql == reviewed_dynamic
+    assert rpc <= set(inventory.nodes), "every RPC root must resolve to a function"
+    assert static_dml == (rpc & static_dml) | owner_only | maintenance
+    assert dynamic_sql == reviewed_dynamic, (
+        f"actual_dynamic={sorted(dynamic_sql)!r} "
+        f"reviewed_dynamic={sorted(reviewed_dynamic)!r}"
+    )
 
     def reachable(roots: set[str], *, stop_at_rpc: bool = False) -> set[str]:
         seen: set[str] = set()

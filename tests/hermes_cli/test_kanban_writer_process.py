@@ -479,7 +479,30 @@ def test_all_declared_safe_canonical_mutations_route_through_rpc(
             title="safe-parent",
             created_by="default",
         )
+        assert kb.complete_task(
+            conn, parent, result="initial", summary="initial summary"
+        ) is True
         child = kb.create_task(conn, title="safe-child", created_by="default")
+        defaultable = kb.create_task(
+            conn, title="safe-default", created_by="default"
+        )
+        scheduled = kb.create_task(conn, title="safe-schedule", created_by="default")
+        assert kb.schedule_task(conn, scheduled, reason="matrix") is True
+        assert getattr(kb, "_assign_default_assignee")(
+            conn, defaultable, "ava"
+        ) is True
+        getattr(kb, "_record_respawn_guarded")(conn, defaultable, "matrix")
+        getattr(kb, "_record_scratch_tip_event")(conn, defaultable)
+        claimable = kb.create_task(
+            conn, title="safe-claim", assignee="ava", created_by="default"
+        )
+        claimed = kb.claim_task(conn, claimable, claimer="matrix")
+        assert isinstance(claimed, kb.Task) and claimed.id == claimable
+        kb._set_worker_pid(conn, claimable, 12345)
+        assert getattr(kb, "_record_spawn_failure")(
+            conn, claimable, "matrix failure", failure_limit=5
+        ) is False
+        assert type(kb.recompute_ready(conn)) is int
         assert kb.assign_task(conn, child, "ava") is True
         kb.link_tasks(conn, parent, child)
         assert kb.unlink_tasks(conn, parent, child) is True
@@ -495,7 +518,7 @@ def test_all_declared_safe_canonical_mutations_route_through_rpc(
         ) > 0
         assert kb.edit_completed_task_result(
             conn, parent, result="done", summary="summary", metadata={"ok": True}
-        ) is False
+        ) is True
         kb.set_workspace_path(conn, child, Path("/tmp/worktree"))
         kb.set_branch_name(conn, child, "feature/safe-routing")
         kb.add_notify_sub(

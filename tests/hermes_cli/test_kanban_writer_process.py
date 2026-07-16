@@ -53,20 +53,20 @@ def _spawn_writer(db_path: Path) -> subprocess.Popen[str]:
 
 
 def _wait_until_ready(process: subprocess.Popen[str], db_path: Path) -> None:
-    activation_path = writer.writer_activation_path(db_path)
+    ready_path = writer.writer_ready_path(db_path)
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        if activation_path.is_file():
+        if ready_path.is_file():
             return
         returncode = process.poll()
         if returncode is not None:
             stdout, stderr = process.communicate(timeout=1)
             pytest.fail(
-                f"writer exited before activation ({returncode})\n"
+                f"writer exited before readiness ({returncode})\n"
                 f"stdout={stdout}\nstderr={stderr}"
             )
         time.sleep(0.01)
-    pytest.fail(f"writer did not publish {activation_path} within 15 seconds")
+    pytest.fail(f"writer did not publish {ready_path} within 15 seconds")
 
 
 def _stop_writer(process: subprocess.Popen[str]) -> None:
@@ -190,11 +190,11 @@ def test_client_fails_closed_when_activated_writer_process_is_lost(
 ) -> None:
     db_path, process = writer_process
     client = writer.KanbanWriterClient(db_path, timeout_seconds=0.2)
-    activation_path = writer.writer_activation_path(db_path)
+    requirement_path = writer.writer_requirement_path(db_path)
     process.kill()
     process.communicate(timeout=5)
 
-    assert activation_path.is_file(), "activation must survive service loss"
+    assert requirement_path.is_file(), "writer requirement must survive service loss"
     with pytest.raises(writer.WriterUnavailableError):
         client.mutate(
             "create_task",
@@ -204,6 +204,11 @@ def test_client_fails_closed_when_activated_writer_process_is_lost(
 
     with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
         assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+
+    with kb.connect(db_path) as conn:
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        with pytest.raises(writer.WriterUnavailableError):
+            kb.create_task(conn, title="canonical path cannot fall back")
 
 
 def test_reused_request_id_with_changed_envelope_is_rejected(
@@ -233,36 +238,97 @@ def test_reused_request_id_with_changed_envelope_is_rejected(
     assert first
 
 
-def test_activation_is_published_only_after_lifetime_lock_socket_and_token(
+def test_reused_request_id_rejects_changed_provenance_and_operation(
+    writer_process: tuple[Path, subprocess.Popen[str]],
+) -> None:
+    db_path, _ = writer_process
+    request_id = "immutable-envelope"
+    original = writer.KanbanWriterClient(
+        db_path,
+        board="tour-platform",
+        actor_profile="ava",
+        source="worker",
+    )
+    task_id = original.mutate(
+        "create_task", {"title": "original"}, request_id=request_id
+    )
+
+    changed_cases = (
+        (
+            writer.KanbanWriterClient(
+                db_path, board="tour-platform", actor_profile="rita", source="worker"
+            ),
+            "create_task",
+            {"title": "original"},
+        ),
+        (
+            writer.KanbanWriterClient(
+                db_path, board="tour-platform", actor_profile="ava", source="gateway"
+            ),
+            "create_task",
+            {"title": "original"},
+        ),
+        (
+            writer.KanbanWriterClient(
+                db_path, board="other-board", actor_profile="ava", source="worker"
+            ),
+            "create_task",
+            {"title": "original"},
+        ),
+        (
+            original,
+            "add_comment",
+            {"task_id": task_id, "author": "ava", "body": "must not run"},
+        ),
+    )
+    for client, operation, payload in changed_cases:
+        with pytest.raises(writer.WriterProtocolError):
+            client.mutate(operation, payload, request_id=request_id)
+
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM task_comments").fetchone()[0] == 0
+
+
+def test_readiness_is_published_only_after_requirement_socket_token_and_db_identity(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "kanban.db"
     _init_board(db_path)
-    activation_path = writer.writer_activation_path(db_path)
-
-    with kb._cross_process_write_lock_path(db_path):
-        process = _spawn_writer(db_path)
-        try:
-            time.sleep(0.2)
-            assert process.poll() is None
-            assert not activation_path.exists()
-        except BaseException:
-            if process.poll() is None:
-                process.kill()
-            process.communicate(timeout=5)
-            raise
-
+    requirement_path = writer.writer_requirement_path(db_path)
+    ready_path = writer.writer_ready_path(db_path)
+    process = _spawn_writer(db_path)
     try:
         _wait_until_ready(process, db_path)
-        activation = json.loads(activation_path.read_text(encoding="utf-8"))
+        assert requirement_path.is_file()
+        ready = json.loads(ready_path.read_text(encoding="utf-8"))
         with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
             schema_version = conn.execute("PRAGMA schema_version").fetchone()[0]
 
-        assert activation["protocol_version"] == writer.PROTOCOL_VERSION
-        assert activation["db_inode"] == db_path.stat().st_ino
-        assert activation["schema_version"] == schema_version
-        assert activation["writer_pid"] == process.pid
-        assert Path(activation["socket_path"]).is_socket()
-        assert Path(activation["token_path"]).is_file()
+        assert ready["protocol_version"] == writer.PROTOCOL_VERSION
+        assert ready["db_inode"] == db_path.stat().st_ino
+        assert ready["schema_version"] == schema_version
+        assert ready["writer_pid"] == process.pid
+        assert Path(ready["socket_path"]).is_socket()
+        assert Path(ready["token_path"]).is_file()
     finally:
         _stop_writer(process)
+
+    assert requirement_path.is_file(), "graceful stop must remain fail closed"
+    assert not ready_path.exists(), "ephemeral readiness must be removed on graceful stop"
+
+
+def test_sigkill_preserves_requirement_and_stale_readiness_cannot_authorize_fallback(
+    writer_process: tuple[Path, subprocess.Popen[str]],
+) -> None:
+    db_path, process = writer_process
+    requirement_path = writer.writer_requirement_path(db_path)
+
+    process.kill()
+    process.communicate(timeout=5)
+
+    assert requirement_path.is_file()
+    with kb.connect(db_path) as conn:
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        with pytest.raises(writer.WriterUnavailableError):
+            kb.create_task(conn, title="stale readiness is not authority")

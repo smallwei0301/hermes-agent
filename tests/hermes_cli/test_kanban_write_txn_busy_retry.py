@@ -54,6 +54,7 @@ def _no_file_check(monkeypatch):
     # Isolate the boundary behaviour from the post-commit invariant and the
     # host-file fence; this fake connection intentionally has no DB path.
     monkeypatch.setattr(kb, "_check_file_length_invariant", lambda conn: None)
+    monkeypatch.setattr(kb, "_connection_db_path", lambda conn: None)
     monkeypatch.setattr(
         kb,
         "_cross_process_write_lock",

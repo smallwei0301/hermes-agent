@@ -79,6 +79,7 @@ import random
 import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -867,6 +868,7 @@ class Task:
     # (Pre-rename column: ``spawn_failures``.)
     consecutive_failures: int = 0
     worker_pid: Optional[int] = None
+    worker_pid_starttime: Optional[int] = None
     # Short excerpt of the last failure's error text (any outcome, not
     # just spawn). Pre-rename column: ``last_spawn_error``.
     last_failure_error: Optional[str] = None
@@ -956,6 +958,11 @@ class Task:
                 else (row["spawn_failures"] if "spawn_failures" in keys else 0)
             ),
             worker_pid=row["worker_pid"] if "worker_pid" in keys else None,
+            worker_pid_starttime=(
+                row["worker_pid_starttime"]
+                if "worker_pid_starttime" in keys
+                else None
+            ),
             last_failure_error=(
                 row["last_failure_error"] if "last_failure_error" in keys
                 # Same belt-and-suspenders fallback as consecutive_failures above.
@@ -1020,6 +1027,7 @@ class Run:
     claim_lock: Optional[str]
     claim_expires: Optional[int]
     worker_pid: Optional[int]
+    worker_pid_starttime: Optional[int]
     max_runtime_seconds: Optional[int]
     last_heartbeat_at: Optional[int]
     started_at: int
@@ -1044,6 +1052,11 @@ class Run:
             claim_lock=row["claim_lock"],
             claim_expires=row["claim_expires"],
             worker_pid=row["worker_pid"],
+            worker_pid_starttime=(
+                row["worker_pid_starttime"]
+                if "worker_pid_starttime" in row.keys()
+                else None
+            ),
             max_runtime_seconds=row["max_runtime_seconds"],
             last_heartbeat_at=row["last_heartbeat_at"],
             started_at=int(row["started_at"]),
@@ -1122,6 +1135,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- exceeds DEFAULT_FAILURE_LIMIT consecutive non-successes.
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
     worker_pid           INTEGER,
+    worker_pid_starttime INTEGER,
     -- Short excerpt of the most recent failure's error text.
     last_failure_error   TEXT,
     max_runtime_seconds  INTEGER,
@@ -1218,6 +1232,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
     claim_lock          TEXT,
     claim_expires       INTEGER,
     worker_pid          INTEGER,
+    worker_pid_starttime INTEGER,
     max_runtime_seconds INTEGER,
     last_heartbeat_at   INTEGER,
     started_at          INTEGER NOT NULL,
@@ -1276,6 +1291,8 @@ CREATE TABLE IF NOT EXISTS kanban_writer_requests (
     payload_json TEXT NOT NULL,
     response_json TEXT NOT NULL,
     writer_pid INTEGER NOT NULL,
+    peer_pid INTEGER,
+    dispatcher_lock_inode INTEGER,
     created_at INTEGER NOT NULL
 );
 
@@ -1577,6 +1594,152 @@ def _single_writer_owns_path(path: Path) -> bool:
         return kanban_writer.is_writer_owner(path)
     except (ImportError, AttributeError):
         return False
+
+
+_IN_PROCESS_DISPATCH_QUARANTINES: set[Path] = set()
+
+
+class DispatchQuarantinedError(RuntimeError):
+    """Dispatch is disabled until an unidentified worker is reconciled."""
+
+
+@dataclass(frozen=True)
+class _DispatchQuarantineIdentity:
+    path: Path
+    device: int
+    inode: int
+
+
+def _canonical_dispatch_db_path(
+    conn: sqlite3.Connection,
+    *,
+    board: Optional[str],
+) -> Path:
+    connected = _connection_db_path(conn)
+    if connected is not None:
+        return connected
+    return kanban_db_path(board=board).resolve(strict=False)
+
+
+def _dispatch_quarantine_path(db_path: Path) -> Path:
+    return db_path.with_name(db_path.name + ".dispatch.quarantine")
+
+
+def _dispatch_quarantine_active(db_path: Path) -> bool:
+    path = _dispatch_quarantine_path(db_path)
+    if path in _IN_PROCESS_DISPATCH_QUARANTINES:
+        return True
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    getuid = getattr(os, "getuid", None)
+    if (
+        not callable(getuid)
+        or not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != getuid()
+        or stat.S_IMODE(metadata.st_mode) != 0o600
+    ):
+        raise DispatchQuarantinedError(
+            f"unsafe dispatch quarantine artifact: {path}"
+        )
+    return True
+
+
+def _fsync_parent_directory(path: Path) -> None:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    descriptor = os.open(path.parent, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _arm_dispatch_quarantine(
+    db_path: Path,
+    *,
+    task_id: str,
+    run_id: Optional[int],
+    claim_lock: Optional[str],
+    worker_pid: Optional[int],
+) -> _DispatchQuarantineIdentity:
+    path = _dispatch_quarantine_path(db_path)
+    _IN_PROCESS_DISPATCH_QUARANTINES.add(path)
+    getuid = getattr(os, "getuid", None)
+    if not callable(getuid):
+        raise DispatchQuarantinedError("dispatch quarantine requires getuid")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = None
+    try:
+        descriptor = os.open(path, flags, 0o600)
+        payload = json.dumps(
+            {
+                "claim_lock": claim_lock,
+                "created_at": int(time.time()),
+                "reason": "spawn_intent_pending_pid_persistence",
+                "run_id": run_id,
+                "task_id": task_id,
+                "worker_pid": int(worker_pid) if worker_pid is not None else None,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        payload_view = memoryview(payload)
+        while payload_view:
+            written = os.write(descriptor, payload_view)
+            if written <= 0:
+                raise OSError("short write creating dispatch quarantine")
+            payload_view = payload_view[written:]
+        os.fsync(descriptor)
+        _fsync_parent_directory(path)
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+        ):
+            raise DispatchQuarantinedError(
+                f"unsafe dispatch quarantine artifact: {path}"
+            )
+        return _DispatchQuarantineIdentity(
+            path=path,
+            device=metadata.st_dev,
+            inode=metadata.st_ino,
+        )
+    except FileExistsError:
+        metadata = path.lstat()
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+        ):
+            raise DispatchQuarantinedError(
+                f"unsafe dispatch quarantine artifact: {path}"
+            )
+        raise DispatchQuarantinedError(
+            f"dispatch already quarantined: {path}"
+        )
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _clear_dispatch_quarantine(identity: _DispatchQuarantineIdentity) -> None:
+    try:
+        metadata = identity.path.lstat()
+    except FileNotFoundError:
+        return
+    if (metadata.st_dev, metadata.st_ino) != (identity.device, identity.inode):
+        raise DispatchQuarantinedError(
+            f"dispatch quarantine identity changed: {identity.path}"
+        )
+    identity.path.unlink()
+    _fsync_parent_directory(identity.path)
+    _IN_PROCESS_DISPATCH_QUARANTINES.discard(identity.path)
 
 
 @contextlib.contextmanager
@@ -2225,6 +2388,13 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             )
     if "worker_pid" not in cols:
         _add_column_if_missing(conn, "tasks", "worker_pid", "worker_pid INTEGER")
+    if "worker_pid_starttime" not in cols:
+        _add_column_if_missing(
+            conn,
+            "tasks",
+            "worker_pid_starttime",
+            "worker_pid_starttime INTEGER",
+        )
     if "last_failure_error" not in cols:
         added = _add_column_if_missing(
             conn, "tasks", "last_failure_error", "last_failure_error TEXT"
@@ -2322,6 +2492,34 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)"
     )
+
+    task_run_cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(task_runs)")
+    }
+    if task_run_cols and "worker_pid_starttime" not in task_run_cols:
+        _add_column_if_missing(
+            conn,
+            "task_runs",
+            "worker_pid_starttime",
+            "worker_pid_starttime INTEGER",
+        )
+
+    writer_request_cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(kanban_writer_requests)")
+    }
+    if writer_request_cols:
+        if "peer_pid" not in writer_request_cols:
+            _add_column_if_missing(
+                conn, "kanban_writer_requests", "peer_pid", "peer_pid INTEGER"
+            )
+        if "dispatcher_lock_inode" not in writer_request_cols:
+            _add_column_if_missing(
+                conn,
+                "kanban_writer_requests",
+                "dispatcher_lock_inode",
+                "dispatcher_lock_inode INTEGER",
+            )
 
     # task_events gained a run_id column; back-fill it as NULL for
     # historical events (they predate runs and can't be attributed).
@@ -3369,13 +3567,10 @@ def get_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Att
     )
 
 
-def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Attachment]:
-    """Delete an attachment row and its on-disk blob. Returns the removed row.
-
-    Returns ``None`` when no row matched. The blob is removed best-effort
-    (a missing file is not an error); the metadata row is the source of
-    truth for whether an attachment "exists".
-    """
+def _delete_attachment_mutation(
+    conn: sqlite3.Connection, attachment_id: int
+) -> Optional[Attachment]:
+    """Delete attachment metadata and return the row for caller-side cleanup."""
     with write_txn(conn):
         att = get_attachment(conn, attachment_id)
         if att is None:
@@ -3384,6 +3579,14 @@ def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[
         _append_event(
             conn, att.task_id, "attachment_removed", {"filename": att.filename}
         )
+    return att
+
+
+def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Attachment]:
+    """Delete metadata through the writer, then remove the blob in the caller."""
+    att = _delete_attachment_mutation(conn, attachment_id)
+    if att is None:
+        return None
     try:
         p = Path(att.stored_path)
         if p.is_file():
@@ -3478,7 +3681,8 @@ def _end_run(
                ended_at      = ?,
                claim_lock    = NULL,
                claim_expires = NULL,
-               worker_pid    = NULL
+               worker_pid    = NULL,
+               worker_pid_starttime = NULL
          WHERE id = ?
            AND ended_at IS NULL
         """,
@@ -3745,7 +3949,8 @@ def _claim_task_mutation(
                    SET status = 'reclaimed', outcome = 'reclaimed',
                        summary = COALESCE(summary, 'invariant recovery on re-claim'),
                        ended_at = ?,
-                       claim_lock = NULL, claim_expires = NULL, worker_pid = NULL
+                       claim_lock = NULL, claim_expires = NULL, worker_pid = NULL,
+                       worker_pid_starttime = NULL
                  WHERE id = ? AND ended_at IS NULL
                 """,
                 (now, int(stale["current_run_id"])),
@@ -3935,6 +4140,187 @@ def heartbeat_claim(
         return False
 
 
+def _extend_stale_claim_mutation(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    expected_run_id: Optional[int],
+    expected_claim_lock: Optional[str],
+    expected_worker_pid: Optional[int],
+    expected_worker_starttime: Optional[int],
+    expected_claim_expires: int,
+    expected_last_heartbeat_at: Optional[int],
+    new_expires: int,
+    now: int,
+) -> bool:
+    """Writer-owned CAS that extends an expired claim for a live worker."""
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET claim_expires = ? "
+            "WHERE id = ? AND status = 'running' AND claim_lock IS ? "
+            "AND current_run_id IS ? AND worker_pid IS ? "
+            "AND worker_pid_starttime IS ? "
+            "AND claim_expires IS ? AND last_heartbeat_at IS ? "
+            "AND claim_expires < ?",
+            (
+                new_expires,
+                task_id,
+                expected_claim_lock,
+                expected_run_id,
+                expected_worker_pid,
+                expected_worker_starttime,
+                expected_claim_expires,
+                expected_last_heartbeat_at,
+                now,
+            ),
+        )
+        if cur.rowcount != 1:
+            return False
+        run_id = expected_run_id
+        if run_id is not None:
+            conn.execute(
+                "UPDATE task_runs SET claim_expires = ? WHERE id = ?",
+                (new_expires, run_id),
+            )
+        _append_event(
+            conn,
+            task_id,
+            "claim_extended",
+            {
+                "reason": "pid_alive",
+                "worker_pid": expected_worker_pid,
+                "worker_pid_starttime": expected_worker_starttime,
+                "claim_lock": expected_claim_lock,
+                "claim_expires_was": expected_claim_expires,
+                "claim_expires_now": new_expires,
+                "last_heartbeat_at": expected_last_heartbeat_at,
+            },
+            run_id=run_id,
+        )
+    return True
+
+
+def _defer_stale_claim_mutation(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    expected_run_id: Optional[int],
+    expected_claim_lock: Optional[str],
+    expected_worker_pid: Optional[int],
+    expected_worker_starttime: Optional[int],
+    expected_claim_expires: Optional[int],
+    expected_last_heartbeat_at: Optional[int],
+    now: int,
+    termination: dict[str, Any],
+    reason: str,
+) -> bool:
+    """Writer-owned CAS that keeps a claim held after a worker survives kill."""
+    grace = max(
+        int(expected_claim_expires or 0),
+        now + RECLAIM_DEFER_GRACE_SECONDS,
+    )
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET claim_expires = ? "
+            "WHERE id = ? AND status = 'running' AND claim_lock IS ? "
+            "AND current_run_id IS ? AND worker_pid IS ? "
+            "AND worker_pid_starttime IS ? "
+            "AND claim_expires IS ? AND last_heartbeat_at IS ?",
+            (
+                grace,
+                task_id,
+                expected_claim_lock,
+                expected_run_id,
+                expected_worker_pid,
+                expected_worker_starttime,
+                expected_claim_expires,
+                expected_last_heartbeat_at,
+            ),
+        )
+        if cur.rowcount != 1:
+            return False
+        run_id = expected_run_id
+        if run_id is not None:
+            conn.execute(
+                "UPDATE task_runs SET claim_expires = ? WHERE id = ?",
+                (grace, run_id),
+            )
+        payload = {
+            "reason": reason,
+            "claim_lock": expected_claim_lock,
+            "claim_expires_now": grace,
+        }
+        payload.update(termination)
+        _append_event(
+            conn, task_id, "reclaim_deferred", payload, run_id=run_id
+        )
+    return True
+
+
+def _reclaim_stale_claim_mutation(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    expected_run_id: Optional[int],
+    expected_claim_lock: Optional[str],
+    expected_worker_pid: Optional[int],
+    expected_worker_starttime: Optional[int],
+    expected_claim_expires: int,
+    expected_last_heartbeat_at: Optional[int],
+    now: int,
+    host_local: bool,
+    heartbeat_stale: bool,
+    termination: dict[str, Any],
+) -> bool:
+    """Writer-owned CAS that releases one exact expired claim."""
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+            "claim_expires = NULL, worker_pid = NULL, "
+            "worker_pid_starttime = NULL "
+            "WHERE id = ? AND status = 'running' AND claim_lock IS ? "
+            "AND current_run_id IS ? AND worker_pid IS ? "
+            "AND worker_pid_starttime IS ? "
+            "AND claim_expires IS ? AND last_heartbeat_at IS ? "
+            "AND claim_expires < ?",
+            (
+                task_id,
+                expected_claim_lock,
+                expected_run_id,
+                expected_worker_pid,
+                expected_worker_starttime,
+                expected_claim_expires,
+                expected_last_heartbeat_at,
+                now,
+            ),
+        )
+        if cur.rowcount != 1:
+            return False
+        run_id = _end_run(
+            conn,
+            task_id,
+            outcome="reclaimed",
+            status="reclaimed",
+            error=f"stale_lock={expected_claim_lock}",
+            metadata=termination,
+        )
+        payload = {
+            "stale_lock": expected_claim_lock,
+            "worker_pid": expected_worker_pid,
+            "worker_pid_starttime": expected_worker_starttime,
+            "claim_expires": expected_claim_expires,
+            "last_heartbeat_at": expected_last_heartbeat_at,
+            "now": now,
+            "host_local": host_local,
+            "heartbeat_stale": heartbeat_stale,
+        }
+        payload.update(termination)
+        _append_event(
+            conn, task_id, "reclaimed", payload, run_id=run_id
+        )
+    return True
+
+
 def release_stale_claims(
     conn: sqlite3.Connection,
     *,
@@ -3969,7 +4355,8 @@ def release_stale_claims(
     reclaimed = 0
     host_prefix = f"{_claimer_id().split(':', 1)[0]}:"
     stale = conn.execute(
-        "SELECT id, claim_lock, worker_pid, claim_expires, last_heartbeat_at "
+        "SELECT id, current_run_id, claim_lock, worker_pid, "
+        "worker_pid_starttime, claim_expires, last_heartbeat_at "
         "FROM tasks "
         "WHERE status = 'running' AND claim_expires IS NOT NULL "
         "  AND claim_expires < ?",
@@ -3990,95 +4377,140 @@ def release_stale_claims(
         if (
             host_local
             and row["worker_pid"]
-            and _pid_alive(row["worker_pid"])
+            and _pid_identity_alive(
+                row["worker_pid"], row["worker_pid_starttime"]
+            )
             and not heartbeat_stale
         ):
             new_expires = now + _resolve_claim_ttl_seconds()
-            with write_txn(conn):
-                cur = conn.execute(
-                    "UPDATE tasks SET claim_expires = ? "
-                    "WHERE id = ? AND status = 'running' "
-                    "  AND claim_lock IS ? "
-                    "  AND claim_expires IS NOT NULL "
-                    "  AND claim_expires < ?",
-                    (new_expires, row["id"], row["claim_lock"], now),
-                )
-                if cur.rowcount != 1:
-                    continue
-                run_id = _current_run_id(conn, row["id"])
-                if run_id is not None:
-                    conn.execute(
-                        "UPDATE task_runs SET claim_expires = ? WHERE id = ?",
-                        (new_expires, run_id),
-                    )
-                _append_event(
-                    conn, row["id"], "claim_extended",
-                    {
-                        "reason": "pid_alive",
-                        "worker_pid": int(row["worker_pid"]),
-                        "claim_lock": row["claim_lock"],
-                        "claim_expires_was": int(row["claim_expires"]),
-                        "claim_expires_now": new_expires,
-                        "last_heartbeat_at": (
-                            int(row["last_heartbeat_at"])
-                            if row["last_heartbeat_at"] is not None
-                            else None
-                        ),
-                    },
-                    run_id=run_id,
-                )
+            _extend_stale_claim_mutation(
+                conn,
+                row["id"],
+                expected_run_id=row["current_run_id"],
+                expected_claim_lock=row["claim_lock"],
+                expected_worker_pid=row["worker_pid"],
+                expected_worker_starttime=row["worker_pid_starttime"],
+                expected_claim_expires=int(row["claim_expires"]),
+                expected_last_heartbeat_at=(
+                    int(row["last_heartbeat_at"])
+                    if row["last_heartbeat_at"] is not None
+                    else None
+                ),
+                new_expires=new_expires,
+                now=now,
+            )
             continue
 
         termination = _terminate_reclaimed_worker(
-            row["worker_pid"], row["claim_lock"], signal_fn=signal_fn,
+            row["worker_pid"],
+            row["claim_lock"],
+            expected_starttime=row["worker_pid_starttime"],
+            signal_fn=signal_fn,
         )
         # Never release a claim while our own worker is still alive: that would
         # spawn a duplicate beside it. Hold the claim and retry next tick.
         if _worker_survived_termination(termination):
-            _defer_reclaim_for_live_worker(
-                conn, row["id"], row["claim_lock"], now, termination,
+            _defer_stale_claim_mutation(
+                conn,
+                row["id"],
+                expected_run_id=row["current_run_id"],
+                expected_claim_lock=row["claim_lock"],
+                expected_worker_pid=row["worker_pid"],
+                expected_worker_starttime=row["worker_pid_starttime"],
+                expected_claim_expires=int(row["claim_expires"]),
+                expected_last_heartbeat_at=(
+                    int(row["last_heartbeat_at"])
+                    if row["last_heartbeat_at"] is not None
+                    else None
+                ),
+                now=now,
+                termination=termination,
                 reason="ttl_expired_worker_alive",
             )
             continue
-        with write_txn(conn):
-            cur = conn.execute(
-                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL "
-                "WHERE id = ? AND status = 'running' AND claim_lock IS ? "
-                "AND claim_expires IS NOT NULL AND claim_expires < ?",
-                (row["id"], row["claim_lock"], now),
-            )
-            if cur.rowcount != 1:
-                continue
-            run_id = _end_run(
-                conn, row["id"],
-                outcome="reclaimed", status="reclaimed",
-                error=f"stale_lock={row['claim_lock']}",
-                metadata=termination,
-            )
-            payload = {
-                "stale_lock": row["claim_lock"],
-                "worker_pid": (
-                    int(row["worker_pid"])
-                    if row["worker_pid"] is not None else None
-                ),
-                "claim_expires": int(row["claim_expires"]),
-                "last_heartbeat_at": (
-                    int(row["last_heartbeat_at"])
-                    if row["last_heartbeat_at"] is not None else None
-                ),
-                "now": now,
-                "host_local": host_local,
-                "heartbeat_stale": bool(heartbeat_stale),
-            }
-            payload.update(termination)
-            _append_event(
-                conn, row["id"], "reclaimed",
-                payload,
-                run_id=run_id,
-            )
+        if _reclaim_stale_claim_mutation(
+            conn,
+            row["id"],
+            expected_run_id=row["current_run_id"],
+            expected_claim_lock=row["claim_lock"],
+            expected_worker_pid=row["worker_pid"],
+            expected_worker_starttime=row["worker_pid_starttime"],
+            expected_claim_expires=int(row["claim_expires"]),
+            expected_last_heartbeat_at=(
+                int(row["last_heartbeat_at"])
+                if row["last_heartbeat_at"] is not None
+                else None
+            ),
+            now=now,
+            host_local=host_local,
+            heartbeat_stale=bool(heartbeat_stale),
+            termination=termination,
+        ):
             reclaimed += 1
     return reclaimed
+
+
+def _reclaim_task_mutation(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    reason: Optional[str] = None,
+    expected_status: str,
+    expected_run_id: Optional[int],
+    expected_claim_lock: Optional[str] = None,
+    expected_worker_pid: Optional[int] = None,
+    expected_worker_starttime: Optional[int] = None,
+    termination: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Writer-owned CAS for an operator-driven reclaim."""
+    termination_payload = dict(termination or {})
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+            "claim_expires = NULL, worker_pid = NULL, "
+            "worker_pid_starttime = NULL, "
+            "consecutive_failures = 0, last_failure_error = NULL "
+            "WHERE id = ? AND status = ? "
+            "AND status IN ('running', 'ready', 'blocked') "
+            "AND current_run_id IS ? AND claim_lock IS ? "
+            "AND worker_pid IS ? AND worker_pid_starttime IS ?",
+            (
+                task_id,
+                expected_status,
+                expected_run_id,
+                expected_claim_lock,
+                expected_worker_pid,
+                expected_worker_starttime,
+            ),
+        )
+        if cur.rowcount != 1:
+            return False
+        run_id = _end_run(
+            conn,
+            task_id,
+            outcome="reclaimed",
+            status="reclaimed",
+            error=(
+                f"manual_reclaim: {reason}"
+                if reason
+                else f"manual_reclaim lock={expected_claim_lock}"
+            ),
+            metadata=termination_payload,
+        )
+        payload = {
+            "manual": True,
+            "reason": reason,
+            "prev_lock": expected_claim_lock,
+        }
+        payload.update(termination_payload)
+        _append_event(
+            conn,
+            task_id,
+            "reclaimed",
+            payload,
+            run_id=run_id,
+        )
+    return True
 
 
 def reclaim_task(
@@ -4088,66 +4520,37 @@ def reclaim_task(
     reason: Optional[str] = None,
     signal_fn=None,
 ) -> bool:
-    """Operator-driven reclaim: release the claim and reset to ``ready``.
-
-    Unlike :func:`release_stale_claims` which only acts on tasks whose
-    ``claim_expires`` has passed, this function reclaims immediately
-    regardless of TTL. Intended for the dashboard/CLI recovery flow
-    when an operator wants to abort a running worker without waiting
-    for the TTL to expire (e.g. after seeing a hallucination warning).
-
-    Returns True if a reclaim happened, False if the task isn't in a
-    reclaimable state (not running, or doesn't exist).
-    """
+    """Terminate locally, then ask the writer to reclaim the exact claim."""
     row = conn.execute(
-        "SELECT status, claim_lock, worker_pid FROM tasks WHERE id = ?",
+        "SELECT status, current_run_id, claim_lock, worker_pid, "
+        "worker_pid_starttime FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if not row:
         return False
     if row["status"] != "running" and row["claim_lock"] is None:
-        # Nothing to reclaim — already ready / blocked / done.
         return False
     prev_lock = row["claim_lock"]
+    worker_pid = row["worker_pid"]
     termination = _terminate_reclaimed_worker(
-        row["worker_pid"], prev_lock, signal_fn=signal_fn,
+        worker_pid,
+        prev_lock,
+        expected_starttime=row["worker_pid_starttime"],
+        signal_fn=signal_fn,
     )
-    with write_txn(conn):
-        cur = conn.execute(
-            "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
-            "claim_expires = NULL, worker_pid = NULL "
-            "WHERE id = ? AND status IN ('running', 'ready', 'blocked') "
-            "AND claim_lock IS ?",
-            (task_id, prev_lock),
-        )
-        if cur.rowcount != 1:
-            return False
-        run_id = _end_run(
-            conn, task_id,
-            outcome="reclaimed", status="reclaimed",
-            error=(
-                f"manual_reclaim: {reason}" if reason
-                else f"manual_reclaim lock={prev_lock}"
-            ),
-            metadata=termination,
-        )
-        payload = {
-            "manual": True,
-            "reason": reason,
-            "prev_lock": prev_lock,
-        }
-        payload.update(termination)
-        _append_event(
-            conn, task_id, "reclaimed",
-            payload,
-            run_id=run_id,
-        )
-    # Operator intervention — they've looked at the task, so the
-    # consecutive-failures counter is now stale. Give the next retry
-    # a fresh budget. (_clear_failure_counter opens its own write_txn,
-    # so it runs after the enclosing one commits.)
-    _clear_failure_counter(conn, task_id)
-    return True
+    if _worker_survived_termination(termination):
+        return False
+    return _reclaim_task_mutation(
+        conn,
+        task_id,
+        reason=reason,
+        expected_status=row["status"],
+        expected_run_id=row["current_run_id"],
+        expected_claim_lock=prev_lock,
+        expected_worker_pid=worker_pid,
+        expected_worker_starttime=row["worker_pid_starttime"],
+        termination=termination,
+    )
 
 
 def reassign_task(
@@ -4395,6 +4798,7 @@ def _complete_task_mutation(
                        claim_lock   = NULL,
                        claim_expires= NULL,
                        worker_pid   = NULL,
+                       worker_pid_starttime = NULL,
                        block_kind   = NULL,
                        block_recurrences = 0
                  WHERE id = ?
@@ -4412,6 +4816,7 @@ def _complete_task_mutation(
                        claim_lock   = NULL,
                        claim_expires= NULL,
                        worker_pid   = NULL,
+                       worker_pid_starttime = NULL,
                        block_kind   = NULL,
                        block_recurrences = 0
                  WHERE id = ?
@@ -4923,15 +5328,17 @@ def edit_completed_task_result(
     return True
 
 
-def block_task(
+def _block_task_mutation(
     conn: sqlite3.Connection,
     task_id: str,
     *,
     reason: Optional[str] = None,
     kind: Optional[str] = None,
     expected_run_id: Optional[int] = None,
-) -> bool:
-    """Transition ``running``/``ready`` → ``blocked`` (or route elsewhere).
+) -> Optional[dict[str, Any]]:
+    """Writer-owned block transition; return caller-side hook metadata.
+
+    Transition ``running``/``ready`` → ``blocked`` (or route elsewhere).
 
     ``kind`` (one of :data:`VALID_BLOCK_KINDS`, or ``None`` for a legacy
     un-typed block) drives routing instead of every block landing in one
@@ -4970,7 +5377,7 @@ def block_task(
             (task_id,),
         ).fetchone()
         if cur_row is None:
-            return False
+            return None
         prev_kind = cur_row["block_kind"] if "block_kind" in cur_row.keys() else None
         prev_recurrences = (
             int(cur_row["block_recurrences"])
@@ -4991,6 +5398,7 @@ def block_task(
                        claim_lock    = NULL,
                        claim_expires = NULL,
                        worker_pid    = NULL,
+                       worker_pid_starttime = NULL,
                        block_kind    = ?
                  WHERE id = ?
                    AND status IN ('running', 'ready')
@@ -4999,7 +5407,7 @@ def block_task(
                 else (kind, task_id, int(expected_run_id)),
             )
             if cur.rowcount != 1:
-                return False
+                return None
             run_id = _end_run(
                 conn, task_id,
                 outcome="blocked", status="blocked",
@@ -5015,15 +5423,11 @@ def block_task(
             )
             routed_to = "todo"
             _blocked_task = get_task(conn, task_id)
-            _fire_kanban_lifecycle_hook(
-                "kanban_task_blocked",
-                task_id,
-                board=get_current_board(),
-                assignee=_blocked_task.assignee if _blocked_task else None,
-                run_id=run_id,
-                reason=reason,
-            )
-            return True
+            return {
+                "assignee": _blocked_task.assignee if _blocked_task else None,
+                "run_id": run_id,
+                "routed_to": routed_to,
+            }
 
         # Truly-blocked kinds. Increment the unblock-loop counter when this is a
         # re-block for the SAME reason after a prior unblock. block_task only
@@ -5044,6 +5448,7 @@ def block_task(
                        claim_lock    = NULL,
                        claim_expires = NULL,
                        worker_pid    = NULL,
+                       worker_pid_starttime = NULL,
                        block_kind    = ?,
                        block_recurrences = ?
                  WHERE id = ?
@@ -5053,7 +5458,7 @@ def block_task(
                 else (kind, recurrences, task_id, int(expected_run_id)),
             )
             if cur.rowcount != 1:
-                return False
+                return None
             run_id = _end_run(
                 conn, task_id,
                 outcome="blocked", status="blocked",
@@ -5083,6 +5488,7 @@ def block_task(
                            claim_lock    = NULL,
                            claim_expires = NULL,
                            worker_pid    = NULL,
+                           worker_pid_starttime = NULL,
                            block_kind    = ?,
                            block_recurrences = ?
                      WHERE id = ?
@@ -5098,6 +5504,7 @@ def block_task(
                            claim_lock    = NULL,
                            claim_expires = NULL,
                            worker_pid    = NULL,
+                           worker_pid_starttime = NULL,
                            block_kind    = ?,
                            block_recurrences = ?
                      WHERE id = ?
@@ -5107,7 +5514,7 @@ def block_task(
                     (kind, recurrences, task_id, int(expected_run_id)),
                 )
             if cur.rowcount != 1:
-                return False
+                return None
             run_id = _end_run(
                 conn, task_id,
                 outcome="blocked", status="blocked",
@@ -5127,12 +5534,37 @@ def block_task(
                 run_id=run_id,
             )
         _blocked_task = get_task(conn, task_id)
+    return {
+        "assignee": _blocked_task.assignee if _blocked_task else None,
+        "run_id": run_id,
+        "routed_to": routed_to,
+    }
+
+
+def block_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    reason: Optional[str] = None,
+    kind: Optional[str] = None,
+    expected_run_id: Optional[int] = None,
+) -> bool:
+    """Transition via the writer, then fire the lifecycle hook in the caller."""
+    metadata = _block_task_mutation(
+        conn,
+        task_id,
+        reason=reason,
+        kind=kind,
+        expected_run_id=expected_run_id,
+    )
+    if metadata is None:
+        return False
     _fire_kanban_lifecycle_hook(
         "kanban_task_blocked",
         task_id,
         board=get_current_board(),
-        assignee=_blocked_task.assignee if _blocked_task else None,
-        run_id=run_id,
+        assignee=metadata.get("assignee"),
+        run_id=metadata.get("run_id"),
         reason=reason,
     )
     return True
@@ -5232,7 +5664,8 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
                    SET status = 'reclaimed', outcome = 'reclaimed',
                        summary = COALESCE(summary, 'invariant recovery on unblock'),
                        ended_at = ?,
-                       claim_lock = NULL, claim_expires = NULL, worker_pid = NULL
+                       claim_lock = NULL, claim_expires = NULL, worker_pid = NULL,
+                       worker_pid_starttime = NULL
                  WHERE id = ? AND ended_at IS NULL
                 """,
                 (now, int(stale["current_run_id"])),
@@ -5593,7 +6026,8 @@ def archive_task(conn: sqlite3.Connection, task_id: str) -> bool:
     with write_txn(conn):
         cur = conn.execute(
             "UPDATE tasks SET status = 'archived', "
-            "    claim_lock = NULL, claim_expires = NULL, worker_pid = NULL "
+            "    claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, "
+            "    worker_pid_starttime = NULL "
             "WHERE id = ? AND status != 'archived'",
             (task_id,),
         )
@@ -5990,7 +6424,8 @@ def schedule_task(
                SET status       = 'scheduled',
                    claim_lock   = NULL,
                    claim_expires= NULL,
-                   worker_pid   = NULL
+                   worker_pid   = NULL,
+                   worker_pid_starttime = NULL
              WHERE id = ?
                AND status IN ('todo', 'ready', 'running', 'blocked')
         """
@@ -6297,10 +6732,39 @@ def _pid_alive(pid: Optional[int]) -> bool:
     return True
 
 
+def _proc_starttime(pid: int) -> Optional[int]:
+    """Return Linux /proc process start ticks, or None when unavailable."""
+    if sys.platform != "linux" or not pid or pid <= 0:
+        return None
+    try:
+        stat_text = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii")
+        tail = stat_text.rsplit(")", 1)[1].split()
+        return int(tail[19])
+    except (FileNotFoundError, PermissionError, OSError, ValueError, IndexError):
+        return None
+
+
+def _pid_identity_alive(
+    pid: Optional[int], expected_starttime: Optional[int]
+) -> bool:
+    if not pid:
+        return False
+    if expected_starttime is not None:
+        observed = _proc_starttime(int(pid))
+        if observed is None:
+            # Identity cannot be proved. Conservatively treat an existing PID
+            # as the original worker so callers do not release its claim.
+            return _pid_alive(pid)
+        if observed != int(expected_starttime):
+            return False
+    return _pid_alive(pid)
+
+
 def _terminate_reclaimed_worker(
     pid: Optional[int],
     claim_lock: Optional[str],
     *,
+    expected_starttime: Optional[int] = None,
     signal_fn=None,
 ) -> dict[str, Any]:
     """Best-effort host-local worker termination for reclaim paths."""
@@ -6312,6 +6776,10 @@ def _terminate_reclaimed_worker(
         "termination_attempted": False,
         "terminated": False,
         "sigkill": False,
+        "expected_starttime": expected_starttime,
+        "identity_missing": False,
+        "identity_mismatch": False,
+        "identity_unavailable": False,
     }
     if not pid or pid <= 0 or not claim_lock:
         return info
@@ -6320,6 +6788,37 @@ def _terminate_reclaimed_worker(
     if not str(claim_lock).startswith(host_prefix):
         return info
     info["host_local"] = True
+
+    if expected_starttime is None and signal_fn is None:
+        info["termination_attempted"] = True
+        info["identity_missing"] = True
+        return info
+    if expected_starttime is not None:
+        observed_starttime = _proc_starttime(int(pid))
+        info["observed_starttime"] = observed_starttime
+        if observed_starttime is None:
+            if _pid_alive(int(pid)):
+                info["termination_attempted"] = True
+                info["identity_unavailable"] = True
+            else:
+                info["terminated"] = True
+            return info
+        if observed_starttime != int(expected_starttime):
+            info["identity_mismatch"] = True
+            info["terminated"] = True
+            return info
+
+    def identity_state() -> str:
+        if not _pid_alive(int(pid)):
+            return "gone"
+        if expected_starttime is None:
+            return "same"
+        observed = _proc_starttime(int(pid))
+        if observed is None:
+            return "unknown"
+        if observed != int(expected_starttime):
+            return "gone"
+        return "same"
 
     kill = signal_fn if signal_fn is not None else (
         os.kill if hasattr(os, "kill") else None
@@ -6340,22 +6839,39 @@ def _terminate_reclaimed_worker(
         return info
 
     for _ in range(10):
-        if not _pid_alive(pid):
+        state = identity_state()
+        if state == "gone":
             info["terminated"] = True
+            return info
+        if state == "unknown":
+            info["identity_unavailable"] = True
             return info
         time.sleep(0.5)
 
-    if _pid_alive(pid):
-        try:
-            # signal.SIGKILL doesn't exist on Windows; fall back to SIGTERM
-            # (which maps to TerminateProcess via the stdlib shim).
-            _sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-            kill(int(pid), _sigkill)
-            info["sigkill"] = True
-        except (ProcessLookupError, OSError):
-            return info
+    state = identity_state()
+    if state == "gone":
+        info["terminated"] = True
+        return info
+    if state == "unknown":
+        info["identity_unavailable"] = True
+        return info
+    try:
+        # signal.SIGKILL doesn't exist on Windows; fall back to SIGTERM
+        # (which maps to TerminateProcess via the stdlib shim).
+        _sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        kill(int(pid), _sigkill)
+        info["sigkill"] = True
+    except ProcessLookupError:
+        info["terminated"] = True
+        return info
+    except OSError:
+        return info
 
-    info["terminated"] = not _pid_alive(pid)
+    final_state = identity_state()
+    if final_state == "gone":
+        info["terminated"] = True
+    elif final_state == "unknown":
+        info["identity_unavailable"] = True
     return info
 
 
@@ -6373,47 +6889,6 @@ def _worker_survived_termination(termination: dict) -> bool:
         and termination.get("host_local")
         and not termination.get("terminated")
     )
-
-
-def _defer_reclaim_for_live_worker(
-    conn: sqlite3.Connection,
-    task_id: str,
-    claim_lock: Optional[str],
-    now: int,
-    termination: dict,
-    *,
-    reason: str,
-) -> None:
-    """Hold a claim whose worker survived termination instead of releasing it.
-
-    Extends ``claim_expires`` by ``RECLAIM_DEFER_GRACE_SECONDS`` so the task
-    stays ``running`` (no duplicate spawn) and records a ``reclaim_deferred``
-    event so the hold is visible in ``hermes kanban tail``. The next dispatch
-    tick retries the kill; this is self-correcting because not spawning a
-    duplicate is what lets the throttled worker finally die.
-    """
-    grace = now + RECLAIM_DEFER_GRACE_SECONDS
-    with write_txn(conn):
-        cur = conn.execute(
-            "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' AND claim_lock IS ?",
-            (grace, task_id, claim_lock),
-        )
-        if cur.rowcount != 1:
-            return
-        run_id = _current_run_id(conn, task_id)
-        if run_id is not None:
-            conn.execute(
-                "UPDATE task_runs SET claim_expires = ? WHERE id = ?",
-                (grace, run_id),
-            )
-        payload = {
-            "reason": reason,
-            "claim_lock": claim_lock,
-            "claim_expires_now": grace,
-        }
-        payload.update(termination)
-        _append_event(conn, task_id, "reclaim_deferred", payload, run_id=run_id)
 
 
 def heartbeat_worker(
@@ -6467,6 +6942,116 @@ def heartbeat_worker(
     return True
 
 
+def _record_runtime_timeout_mutation(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    observed_now: int,
+    expected_run_id: Optional[int],
+    expected_claim_lock: Optional[str],
+    expected_worker_pid: int,
+    expected_worker_starttime: Optional[int],
+    expected_active_started_at: int,
+    expected_max_runtime_seconds: int,
+    killed: bool,
+) -> Optional[dict[str, bool]]:
+    """Atomically finalize one exact timed-out attempt in the writer."""
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT t.status, t.current_run_id, t.claim_lock, t.worker_pid, "
+            "t.worker_pid_starttime, t.max_runtime_seconds, "
+            "t.consecutive_failures, t.max_retries, "
+            "COALESCE(r.started_at, t.started_at) AS active_started_at "
+            "FROM tasks t LEFT JOIN task_runs r ON r.id = t.current_run_id "
+            "WHERE t.id = ?",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if (
+            row["status"] != "running"
+            or row["current_run_id"] != expected_run_id
+            or row["claim_lock"] != expected_claim_lock
+            or row["worker_pid"] != expected_worker_pid
+            or row["worker_pid_starttime"] != expected_worker_starttime
+            or row["max_runtime_seconds"] != expected_max_runtime_seconds
+            or row["active_started_at"] != expected_active_started_at
+            or observed_now - expected_active_started_at
+            < expected_max_runtime_seconds
+        ):
+            return None
+
+        failures = int(row["consecutive_failures"]) + 1
+        task_override = row["max_retries"]
+        effective_limit = (
+            int(task_override)
+            if task_override is not None
+            else int(DEFAULT_FAILURE_LIMIT)
+        )
+        limit_source = "task" if task_override is not None else "dispatcher"
+        blocked = failures >= effective_limit
+        next_status = "blocked" if blocked else "ready"
+        error = (
+            f"elapsed {observed_now - expected_active_started_at}s > "
+            f"limit {expected_max_runtime_seconds}s"
+        )
+        cur = conn.execute(
+            "UPDATE tasks SET status = ?, claim_lock = NULL, "
+            "claim_expires = NULL, worker_pid = NULL, "
+            "worker_pid_starttime = NULL, last_heartbeat_at = NULL, "
+            "consecutive_failures = ?, last_failure_error = ? "
+            "WHERE id = ? AND status = 'running' AND current_run_id IS ? "
+            "AND worker_pid = ? AND worker_pid_starttime IS ? "
+            "AND claim_lock IS ? AND max_runtime_seconds = ?",
+            (
+                next_status,
+                failures,
+                error[:500],
+                task_id,
+                expected_run_id,
+                expected_worker_pid,
+                expected_worker_starttime,
+                expected_claim_lock,
+                expected_max_runtime_seconds,
+            ),
+        )
+        if cur.rowcount != 1:
+            return None
+        payload = {
+            "pid": expected_worker_pid,
+            "pid_starttime": expected_worker_starttime,
+            "elapsed_seconds": observed_now - expected_active_started_at,
+            "limit_seconds": expected_max_runtime_seconds,
+            "sigkill": killed,
+        }
+        run_id = _end_run(
+            conn,
+            task_id,
+            outcome="timed_out",
+            status="timed_out",
+            error=error,
+            metadata=payload,
+        )
+        _append_event(conn, task_id, "timed_out", payload, run_id=run_id)
+        if blocked:
+            _append_event(
+                conn,
+                task_id,
+                "gave_up",
+                {
+                    "failures": failures,
+                    "effective_limit": effective_limit,
+                    "limit_source": limit_source,
+                    "error": error[:500],
+                    "trigger_outcome": "timed_out",
+                    "pid": expected_worker_pid,
+                    "sigkill": killed,
+                },
+                run_id=None,
+            )
+        return {"timed_out": True, "auto_blocked": blocked}
+
+
 def enforce_max_runtime(
     conn: sqlite3.Connection,
     *,
@@ -6490,7 +7075,8 @@ def enforce_max_runtime(
     host_prefix = f"{_claimer_id().split(':', 1)[0]}:"
 
     rows = conn.execute(
-        "SELECT t.id, t.worker_pid, "
+        "SELECT t.id, t.current_run_id, t.worker_pid, "
+        "       t.worker_pid_starttime, "
         "       COALESCE(r.started_at, t.started_at) AS active_started_at, "
         "       t.max_runtime_seconds, t.claim_lock "
         "FROM tasks t "
@@ -6512,72 +7098,29 @@ def enforce_max_runtime(
 
         pid = int(row["worker_pid"])
         tid = row["id"]
-        # SIGTERM then SIGKILL. Keep it simple: 5 s grace. Workers that
-        # want a cleaner shutdown can install their own SIGTERM handler
-        # before the grace expires.
-        killed = False
-        kill = signal_fn if signal_fn is not None else (
-            os.kill if hasattr(os, "kill") else None
+        termination = _terminate_reclaimed_worker(
+            pid,
+            row["claim_lock"],
+            expected_starttime=row["worker_pid_starttime"],
+            signal_fn=signal_fn,
         )
-        if kill is not None:
-            try:
-                kill(pid, signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                pass
-            # Short polling wait — no time.sleep on the write txn.
-            for _ in range(10):
-                if not _pid_alive(pid):
-                    break
-                time.sleep(0.5)
-            if _pid_alive(pid):
-                try:
-                    # signal.SIGKILL doesn't exist on Windows.
-                    _sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-                    kill(pid, _sigkill)
-                    killed = True
-                except (ProcessLookupError, OSError):
-                    pass
+        if _worker_survived_termination(termination):
+            continue
 
-        with write_txn(conn):
-            cur = conn.execute(
-                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, "
-                "last_heartbeat_at = NULL "
-                "WHERE id = ? AND status = 'running' "
-                "  AND worker_pid = ? AND claim_lock IS ?",
-                (tid, pid, row["claim_lock"]),
-            )
-            if cur.rowcount == 1:
-                payload = {
-                    "pid": pid,
-                    "elapsed_seconds": int(elapsed),
-                    "limit_seconds": int(row["max_runtime_seconds"]),
-                    "sigkill": killed,
-                }
-                run_id = _end_run(
-                    conn, tid,
-                    outcome="timed_out", status="timed_out",
-                    error=f"elapsed {int(elapsed)}s > limit {int(row['max_runtime_seconds'])}s",
-                    metadata=payload,
-                )
-                _append_event(
-                    conn, tid, "timed_out", payload, run_id=run_id,
-                )
-                timed_out.append(tid)
-        # Increment the unified failure counter. Outside the write_txn
-        # above because ``_record_task_failure`` opens its own. If the
-        # breaker trips, this flips the task ``ready → blocked`` and
-        # emits a ``gave_up`` event on top of the ``timed_out`` we
-        # already emitted.
-        if cur.rowcount == 1:
-            _record_task_failure(
-                conn, tid,
-                error=f"elapsed {int(elapsed)}s > limit {int(row['max_runtime_seconds'])}s",
-                outcome="timed_out",
-                release_claim=False,
-                end_run=False,
-                event_payload_extra={"pid": pid, "sigkill": killed},
-            )
+        result = _record_runtime_timeout_mutation(
+            conn,
+            tid,
+            observed_now=now,
+            expected_run_id=row["current_run_id"],
+            expected_claim_lock=row["claim_lock"],
+            expected_worker_pid=pid,
+            expected_worker_starttime=row["worker_pid_starttime"],
+            expected_active_started_at=int(row["active_started_at"]),
+            expected_max_runtime_seconds=int(row["max_runtime_seconds"]),
+            killed=bool(termination.get("sigkill")),
+        )
+        if result is not None:
+            timed_out.append(tid)
     return timed_out
 
 
@@ -6586,6 +7129,100 @@ def enforce_max_runtime(
 # the ``dispatch_stale_timeout_seconds`` threshold.  Hardcoded at 1 hour
 # to match the original spec (">4h started + no commits in 1h").
 _STALE_HEARTBEAT_GAP_SECONDS = 3600
+
+
+def _record_stale_reclaim_mutation(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    observed_now: int,
+    stale_timeout_seconds: int,
+    expected_run_id: Optional[int],
+    expected_claim_lock: Optional[str],
+    expected_worker_pid: Optional[int],
+    expected_worker_starttime: Optional[int],
+    expected_claim_expires: Optional[int],
+    expected_active_started_at: int,
+    expected_last_heartbeat_at: Optional[int],
+    termination: dict[str, Any],
+) -> bool:
+    """Atomically reclaim one exact heartbeat-stale attempt in the writer."""
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT t.status, t.current_run_id, t.claim_lock, t.worker_pid, "
+            "t.worker_pid_starttime, t.claim_expires, t.last_heartbeat_at, "
+            "COALESCE(r.started_at, t.started_at) AS active_started_at "
+            "FROM tasks t LEFT JOIN task_runs r ON r.id = t.current_run_id "
+            "WHERE t.id = ?",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        heartbeat = row["last_heartbeat_at"]
+        heartbeat_age = (
+            observed_now - int(heartbeat) if heartbeat is not None else None
+        )
+        if (
+            row["status"] != "running"
+            or row["current_run_id"] != expected_run_id
+            or row["claim_lock"] != expected_claim_lock
+            or row["worker_pid"] != expected_worker_pid
+            or row["worker_pid_starttime"] != expected_worker_starttime
+            or row["claim_expires"] != expected_claim_expires
+            or heartbeat != expected_last_heartbeat_at
+            or row["active_started_at"] != expected_active_started_at
+            or observed_now - expected_active_started_at < stale_timeout_seconds
+            or (
+                heartbeat_age is not None
+                and heartbeat_age < _STALE_HEARTBEAT_GAP_SECONDS
+            )
+        ):
+            return False
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+            "claim_expires = NULL, worker_pid = NULL, "
+            "worker_pid_starttime = NULL, last_heartbeat_at = NULL "
+            "WHERE id = ? AND status = 'running' AND current_run_id IS ? "
+            "AND claim_lock IS ? AND worker_pid IS ? "
+            "AND worker_pid_starttime IS ? AND claim_expires IS ? "
+            "AND last_heartbeat_at IS ?",
+            (
+                task_id,
+                expected_run_id,
+                expected_claim_lock,
+                expected_worker_pid,
+                expected_worker_starttime,
+                expected_claim_expires,
+                expected_last_heartbeat_at,
+            ),
+        )
+        if cur.rowcount != 1:
+            return False
+        elapsed = observed_now - expected_active_started_at
+        payload = {
+            "elapsed_seconds": elapsed,
+            "last_heartbeat_at": expected_last_heartbeat_at,
+            "heartbeat_age_seconds": heartbeat_age,
+            "timeout_seconds": stale_timeout_seconds,
+            "pid": expected_worker_pid,
+            "pid_starttime": expected_worker_starttime,
+        }
+        payload.update(termination)
+        run_id = _end_run(
+            conn,
+            task_id,
+            outcome="stale",
+            status="stale",
+            error=(
+                f"no heartbeat for {heartbeat_age}s "
+                if heartbeat_age is not None
+                else "no heartbeat ever"
+            )
+            + f" after {elapsed}s running",
+            metadata=payload,
+        )
+        _append_event(conn, task_id, "stale", payload, run_id=run_id)
+    return True
 
 
 def detect_stale_running(
@@ -6625,7 +7262,9 @@ def detect_stale_running(
     reclaimed: list[str] = []
 
     rows = conn.execute(
-        "SELECT t.id, t.worker_pid, t.last_heartbeat_at, t.claim_lock, "
+        "SELECT t.id, t.current_run_id, t.worker_pid, "
+        "       t.worker_pid_starttime, t.last_heartbeat_at, "
+        "       t.claim_lock, t.claim_expires, "
         "       COALESCE(r.started_at, t.started_at) AS active_started_at "
         "FROM tasks t "
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
@@ -6652,56 +7291,48 @@ def detect_stale_running(
 
         # Terminate the worker if it's still host-local.
         termination = _terminate_reclaimed_worker(
-            pid, lock, signal_fn=signal_fn,
+            pid,
+            lock,
+            expected_starttime=row["worker_pid_starttime"],
+            signal_fn=signal_fn,
         )
 
         # Never release a claim while our own worker is still alive: that would
         # spawn a duplicate beside it. Hold the claim and retry next tick.
         if _worker_survived_termination(termination):
-            _defer_reclaim_for_live_worker(
-                conn, tid, lock, now, termination,
+            _defer_stale_claim_mutation(
+                conn,
+                tid,
+                expected_run_id=row["current_run_id"],
+                expected_claim_lock=row["claim_lock"],
+                expected_worker_pid=row["worker_pid"],
+                expected_worker_starttime=row["worker_pid_starttime"],
+                expected_claim_expires=row["claim_expires"],
+                expected_last_heartbeat_at=(
+                    int(last_hb) if last_hb is not None else None
+                ),
+                now=now,
+                termination=termination,
                 reason="heartbeat_stale_worker_alive",
             )
             continue
 
-        with write_txn(conn):
-            cur = conn.execute(
-                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, "
-                "last_heartbeat_at = NULL "
-                "WHERE id = ? AND status = 'running' "
-                "  AND claim_lock IS ?",
-                (tid, row["claim_lock"]),
-            )
-            if cur.rowcount != 1:
-                continue
-
-            payload = {
-                "elapsed_seconds": int(elapsed),
-                "last_heartbeat_at": (
-                    int(last_hb) if last_hb is not None else None
-                ),
-                "heartbeat_age_seconds": (
-                    int(hb_age) if hb_age is not None else None
-                ),
-                "timeout_seconds": stale_timeout_seconds,
-                "pid": int(pid) if pid else None,
-            }
-            payload.update(termination)
-
-            run_id = _end_run(
-                conn, tid,
-                outcome="stale", status="stale",
-                error=(
-                    f"no heartbeat for {int(hb_age)}s "
-                    if hb_age is not None
-                    else "no heartbeat ever"
-                ) + f" after {int(elapsed)}s running",
-                metadata=payload,
-            )
-            _append_event(
-                conn, tid, "stale", payload, run_id=run_id,
-            )
+        if _record_stale_reclaim_mutation(
+            conn,
+            tid,
+            observed_now=now,
+            stale_timeout_seconds=stale_timeout_seconds,
+            expected_run_id=row["current_run_id"],
+            expected_claim_lock=row["claim_lock"],
+            expected_worker_pid=row["worker_pid"],
+            expected_worker_starttime=row["worker_pid_starttime"],
+            expected_claim_expires=row["claim_expires"],
+            expected_active_started_at=int(row["active_started_at"]),
+            expected_last_heartbeat_at=(
+                int(last_hb) if last_hb is not None else None
+            ),
+            termination=termination,
+        ):
             reclaimed.append(tid)
 
         # Intentionally NOT calling _record_task_failure here. Stale reclaim
@@ -6728,199 +7359,245 @@ def _error_fingerprint(error_text: str) -> str:
     return fp.lower().strip()
 
 
-def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
-    """Reclaim ``running`` tasks whose worker PID is no longer alive.
-
-    Appends a ``crashed`` event and drops the task back to ``ready``.
-    Different from ``release_stale_claims``: this checks liveness
-    immediately rather than waiting for the claim TTL.
-
-    Only considers tasks claimed by *this host* — PIDs from other hosts
-    are meaningless here. The host-local check is enough because
-    ``_default_spawn`` always runs the worker on the same host as the
-    dispatcher (the whole design is single-host).
-
-    When the reap registry shows the worker exited cleanly (rc=0) but
-    the task was still ``running`` in the DB, treat it as a protocol
-    violation (worker answered conversationally without calling
-    ``kanban_complete`` / ``kanban_block``) and trip the circuit breaker
-    on the first occurrence — retrying a worker whose CLI keeps
-    returning 0 without a terminal transition just loops forever.
-
-    When the reap registry shows the worker exited with the rate-limit
-    sentinel (``KANBAN_RATE_LIMIT_EXIT_CODE``), the worker bailed on a
-    provider quota wall, NOT a task failure. Such tasks are released back
-    to ``ready`` WITHOUT counting a failure (so a long quota window can't
-    trip the breaker) and stamped with a quota-blocker error so
-    ``check_respawn_guard`` defers their respawn until the window clears.
-    The ids are returned via the ``_last_rate_limited`` function attribute
-    (the public return stays the crashed-only ``list[str]``).
-    """
-    crashed: list[str] = []
-    rate_limited: list[str] = []
-    # Per-crash details collected inside the main txn, used after it
-    # closes to run ``_record_task_failure`` (which needs its own
-    # write_txn so can't nest). ``protocol_violation`` flags the
-    # clean-exit-but-still-running case so we can trip the breaker
-    # immediately instead of incrementing by 1.
-    crash_details: list[tuple[str, int, str, bool, str]] = []
-    # (task_id, pid, claimer, protocol_violation, error_text)
+def _record_dead_worker_mutation(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    expected_run_id: Optional[int],
+    expected_claim_lock: Optional[str],
+    expected_worker_pid: int,
+    expected_worker_starttime: Optional[int],
+    expected_started_at: Optional[int],
+    exit_kind: str,
+    exit_code: Optional[int],
+    error_text: str,
+    force_failure_limit_one: bool,
+) -> Optional[dict[str, Any]]:
+    """Atomically finalize one exact dead-worker attempt in the writer."""
+    if exit_kind not in {
+        "clean_exit",
+        "rate_limited",
+        "nonzero_exit",
+        "signaled",
+        "unknown",
+    }:
+        raise ValueError(f"unsupported worker exit kind: {exit_kind}")
     with write_txn(conn):
-        rows = conn.execute(
-            "SELECT id, worker_pid, claim_lock, started_at FROM tasks "
-            "WHERE status = 'running' AND worker_pid IS NOT NULL"
-        ).fetchall()
-        host_prefix = f"{_claimer_id().split(':', 1)[0]}:"
-        for row in rows:
-            # Only check liveness for claims owned by this host.
-            lock = row["claim_lock"] or ""
-            if not lock.startswith(host_prefix):
-                continue
-            # Skip liveness check inside the launch-window grace period
-            # so a freshly-spawned worker isn't reclaimed before its PID
-            # is visible on /proc.
-            started_at = row["started_at"] if "started_at" in row.keys() else None
-            if started_at is not None:
-                grace = _resolve_crash_grace_seconds()
-                if time.time() - started_at < grace:
-                    continue
-            if _pid_alive(row["worker_pid"]):
-                continue
+        row = conn.execute(
+            "SELECT status, current_run_id, claim_lock, worker_pid, "
+            "worker_pid_starttime, started_at, "
+            "consecutive_failures, max_retries FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if row is None or (
+            row["status"] != "running"
+            or row["current_run_id"] != expected_run_id
+            or row["claim_lock"] != expected_claim_lock
+            or row["worker_pid"] != expected_worker_pid
+            or row["worker_pid_starttime"] != expected_worker_starttime
+            or row["started_at"] != expected_started_at
+        ):
+            return None
 
-            pid = int(row["worker_pid"])
-            kind, code = _classify_worker_exit(pid)
-            rate_limited_exit = False
-            if kind == "clean_exit":
-                # Worker subprocess returned 0 but its task is still
-                # ``running`` in the DB — it exited without calling
-                # ``kanban_complete`` / ``kanban_block``. Retrying won't
-                # help.
-                protocol_violation = True
-                error_text = (
-                    "worker exited cleanly (rc=0) without calling "
-                    "kanban_complete or kanban_block — protocol violation"
-                )
-                event_kind = "protocol_violation"
-                event_payload = {
-                    "pid": pid,
-                    "claimer": row["claim_lock"],
-                    "exit_code": code,
-                }
-            elif kind == "rate_limited":
-                # Worker bailed because the provider rate-limited / exhausted
-                # quota (EX_TEMPFAIL sentinel). This is NOT a task failure —
-                # the task is fine, the account just hit a wall. Release it
-                # back to ``ready`` so the respawn guard defers it until the
-                # quota window clears, and crucially do NOT count a failure
-                # (skip ``_record_task_failure``) so a long quota window can't
-                # trip the circuit breaker and permanently block the card.
-                protocol_violation = False
-                rate_limited_exit = True
-                error_text = (
-                    f"pid {pid} exited rate-limited (quota wall) — "
-                    f"requeued without counting a failure"
-                )
-                event_kind = "rate_limited"
-                event_payload = {
-                    "pid": pid,
-                    "claimer": row["claim_lock"],
-                    "exit_code": code,
-                }
-            else:
-                protocol_violation = False
-                if kind == "nonzero_exit":
-                    error_text = f"pid {pid} exited with code {code}"
-                elif kind == "signaled":
-                    error_text = f"pid {pid} killed by signal {code}"
-                else:
-                    error_text = f"pid {pid} not alive"
-                event_kind = "crashed"
-                event_payload = {"pid": pid, "claimer": row["claim_lock"]}
-                if code is not None and kind != "unknown":
-                    event_payload["exit_kind"] = kind
-                    event_payload["exit_code"] = code
+        event_payload: dict[str, Any] = {
+            "pid": expected_worker_pid,
+            "pid_starttime": expected_worker_starttime,
+            "claimer": expected_claim_lock,
+        }
+        if exit_code is not None and exit_kind != "unknown":
+            event_payload["exit_kind"] = exit_kind
+            event_payload["exit_code"] = exit_code
 
+        if exit_kind == "rate_limited":
             cur = conn.execute(
                 "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL "
-                "WHERE id = ? AND status = 'running' "
-                "  AND worker_pid = ? AND claim_lock IS ?",
-                (row["id"], pid, row["claim_lock"]),
+                "claim_expires = NULL, worker_pid = NULL, "
+                "worker_pid_starttime = NULL, "
+                "last_failure_error = ? WHERE id = ? AND status = 'running' "
+                "AND current_run_id IS ? AND worker_pid = ? "
+                "AND worker_pid_starttime IS ? "
+                "AND claim_lock IS ? AND started_at IS ?",
+                (
+                    error_text[:500],
+                    task_id,
+                    expected_run_id,
+                    expected_worker_pid,
+                    expected_worker_starttime,
+                    expected_claim_lock,
+                    expected_started_at,
+                ),
             )
-            if cur.rowcount == 1:
-                # Rate-limited requeues are a clean release, not a crash —
-                # record the run outcome as ``rate_limited`` so the board
-                # history doesn't show a phantom crash for a quota wall.
-                _run_outcome = "rate_limited" if rate_limited_exit else "crashed"
-                run_id = _end_run(
-                    conn, row["id"],
-                    outcome=_run_outcome, status=_run_outcome,
-                    error=error_text,
-                    metadata=dict(event_payload),
-                )
-                _append_event(
-                    conn, row["id"], event_kind,
-                    event_payload,
-                    run_id=run_id,
-                )
-                if rate_limited_exit:
-                    # Stamp the failure-error column so ``check_respawn_guard``
-                    # recognizes this as a quota blocker and defers the
-                    # respawn until the window clears — WITHOUT touching
-                    # ``consecutive_failures`` (that's the whole point: no
-                    # breaker trip on a throttle).
-                    conn.execute(
-                        "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
-                        (error_text[:500], row["id"]),
-                    )
-                    rate_limited.append(row["id"])
-                else:
-                    crashed.append(row["id"])
-                    crash_details.append(
-                        (row["id"], pid, row["claim_lock"],
-                         protocol_violation, error_text)
-                    )
-    # Outside the main txn: increment the unified failure counter for
-    # each crashed task. If the breaker trips, the task transitions
-    # ready → blocked with a ``gave_up`` event on top of the ``crashed``
-    # event we already emitted.
-    #
-    # Protocol-violation crashes force an immediate trip (failure_limit=1)
-    # because clean-exit-without-transition is deterministic: the next
-    # respawn will do exactly the same thing. Better to surface to a
-    # human with a clear reason than to loop ``DEFAULT_FAILURE_LIMIT``
-    # times first.
+            if cur.rowcount != 1:
+                return None
+            run_id = _end_run(
+                conn,
+                task_id,
+                outcome="rate_limited",
+                status="rate_limited",
+                error=error_text[:500],
+                metadata=dict(event_payload),
+            )
+            _append_event(
+                conn, task_id, "rate_limited", event_payload, run_id=run_id
+            )
+            return {"classification": "rate_limited", "auto_blocked": False}
+
+        failures = int(row["consecutive_failures"]) + 1
+        task_override = row["max_retries"]
+        if task_override is not None:
+            effective_limit = int(task_override)
+            limit_source = "task"
+        else:
+            effective_limit = 1 if force_failure_limit_one else DEFAULT_FAILURE_LIMIT
+            limit_source = "dispatcher"
+        blocked = failures >= effective_limit
+        next_status = "blocked" if blocked else "ready"
+        cur = conn.execute(
+            "UPDATE tasks SET status = ?, claim_lock = NULL, "
+            "claim_expires = NULL, worker_pid = NULL, "
+            "worker_pid_starttime = NULL, "
+            "consecutive_failures = ?, last_failure_error = ? "
+            "WHERE id = ? AND status = 'running' AND current_run_id IS ? "
+            "AND worker_pid = ? AND worker_pid_starttime IS ? "
+            "AND claim_lock IS ? AND started_at IS ?",
+            (
+                next_status,
+                failures,
+                error_text[:500],
+                task_id,
+                expected_run_id,
+                expected_worker_pid,
+                expected_worker_starttime,
+                expected_claim_lock,
+                expected_started_at,
+            ),
+        )
+        if cur.rowcount != 1:
+            return None
+        event_kind = "protocol_violation" if exit_kind == "clean_exit" else "crashed"
+        run_id = _end_run(
+            conn,
+            task_id,
+            outcome="crashed",
+            status="crashed",
+            error=error_text[:500],
+            metadata=dict(event_payload),
+        )
+        _append_event(conn, task_id, event_kind, event_payload, run_id=run_id)
+        if blocked:
+            gave_up_payload = {
+                "failures": failures,
+                "effective_limit": effective_limit,
+                "limit_source": limit_source,
+                "error": error_text[:500],
+                "trigger_outcome": "crashed",
+                "pid": expected_worker_pid,
+                "pid_starttime": expected_worker_starttime,
+                "claimer": expected_claim_lock,
+            }
+            _append_event(
+                conn, task_id, "gave_up", gave_up_payload, run_id=None
+            )
+        return {"classification": "crashed", "auto_blocked": blocked}
+
+
+def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
+    """Classify dead host-local workers in the caller; finalize via writer CAS."""
+    crashed: list[str] = []
     auto_blocked: list[str] = []
-    if crash_details:
-        # Fingerprint errors to detect systemic failures.
-        _fp_counts: dict[str, int] = {}
-        for _, _, _, _, err_text in crash_details:
-            fp = _error_fingerprint(err_text)
-            _fp_counts[fp] = _fp_counts.get(fp, 0) + 1
-        for tid, pid, claimer, protocol_violation, error_text in crash_details:
-            fp = _error_fingerprint(error_text)
-            is_systemic = (
-                not protocol_violation
-                and _fp_counts.get(fp, 0) >= 3
-            )
-            tripped = _record_task_failure(
-                conn, tid,
-                error=error_text,
-                outcome="crashed",
-                failure_limit=1 if (protocol_violation or is_systemic) else None,
-                release_claim=False,
-                end_run=False,
-                event_payload_extra={"pid": pid, "claimer": claimer},
-            )
-            if tripped:
-                auto_blocked.append(tid)
-    # Stash auto-blocked ids on the function for the dispatch loop to pick up.
-    # Keeps the public return type (``list[str]``) stable for direct callers
-    # and tests that destructure the result; ``dispatch_once`` reads this
-    # side-channel attribute to populate ``DispatchResult.auto_blocked``.
+    rate_limited: list[str] = []
     detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
-    # Same side-channel for rate-limited requeues — these did NOT count a
-    # failure and are NOT crashes, so they stay out of the ``crashed`` return.
+    detect_crashed_workers._last_rate_limited = rate_limited  # type: ignore[attr-defined]
+
+    rows = conn.execute(
+        "SELECT id, current_run_id, worker_pid, worker_pid_starttime, "
+        "claim_lock, started_at "
+        "FROM tasks WHERE status = 'running' AND worker_pid IS NOT NULL"
+    ).fetchall()
+    host_prefix = f"{_claimer_id().split(':', 1)[0]}:"
+    candidates: list[dict[str, Any]] = []
+    for row in rows:
+        lock = row["claim_lock"] or ""
+        if not lock.startswith(host_prefix):
+            continue
+        started_at = row["started_at"]
+        if started_at is not None:
+            grace = _resolve_crash_grace_seconds()
+            if time.time() - started_at < grace:
+                continue
+        if _pid_identity_alive(
+            row["worker_pid"], row["worker_pid_starttime"]
+        ):
+            continue
+
+        pid = int(row["worker_pid"])
+        kind, code = _classify_worker_exit(pid)
+        if kind == "clean_exit":
+            error_text = (
+                "worker exited cleanly (rc=0) without calling "
+                "kanban_complete or kanban_block — protocol violation"
+            )
+        elif kind == "rate_limited":
+            error_text = (
+                f"pid {pid} exited rate-limited (quota wall) — "
+                "requeued without counting a failure"
+            )
+        elif kind == "nonzero_exit":
+            error_text = f"pid {pid} exited with code {code}"
+        elif kind == "signaled":
+            error_text = f"pid {pid} killed by signal {code}"
+        else:
+            error_text = f"pid {pid} not alive"
+        candidates.append(
+            {
+                "task_id": row["id"],
+                "run_id": row["current_run_id"],
+                "claim_lock": row["claim_lock"],
+                "pid": pid,
+                "pid_starttime": row["worker_pid_starttime"],
+                "started_at": started_at,
+                "exit_kind": kind,
+                "exit_code": code,
+                "error_text": error_text,
+            }
+        )
+
+    fingerprint_counts: dict[str, int] = {}
+    for candidate in candidates:
+        if candidate["exit_kind"] == "rate_limited":
+            continue
+        fingerprint = _error_fingerprint(candidate["error_text"])
+        fingerprint_counts[fingerprint] = fingerprint_counts.get(fingerprint, 0) + 1
+
+    for candidate in candidates:
+        kind = candidate["exit_kind"]
+        fingerprint = _error_fingerprint(candidate["error_text"])
+        force_limit_one = kind == "clean_exit" or (
+            kind != "rate_limited" and fingerprint_counts.get(fingerprint, 0) >= 3
+        )
+        result = _record_dead_worker_mutation(
+            conn,
+            candidate["task_id"],
+            expected_run_id=candidate["run_id"],
+            expected_claim_lock=candidate["claim_lock"],
+            expected_worker_pid=candidate["pid"],
+            expected_worker_starttime=candidate["pid_starttime"],
+            expected_started_at=candidate["started_at"],
+            exit_kind=kind,
+            exit_code=candidate["exit_code"],
+            error_text=candidate["error_text"],
+            force_failure_limit_one=force_limit_one,
+        )
+        if result is None:
+            continue
+        if result["classification"] == "rate_limited":
+            rate_limited.append(candidate["task_id"])
+        else:
+            crashed.append(candidate["task_id"])
+            if result["auto_blocked"]:
+                auto_blocked.append(candidate["task_id"])
+
+    detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
     detect_crashed_workers._last_rate_limited = rate_limited  # type: ignore[attr-defined]
     return crashed
 
@@ -6935,7 +7612,9 @@ def _record_task_failure(
     release_claim: bool = False,
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
-) -> bool:
+    expected_run_id: Optional[int] = None,
+    expected_claim_lock: Optional[str] = None,
+) -> Optional[bool]:
     """Record a non-success outcome (spawn_failed / crashed / timed_out)
     and maybe trip the circuit breaker.
 
@@ -6972,14 +7651,40 @@ def _record_task_failure(
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
+    if release_claim and (
+        expected_run_id is None or expected_claim_lock is None
+    ):
+        db_path = _connection_db_path(conn)
+        if db_path is not None:
+            from . import kanban_writer as _writer
+
+            if _writer.is_writer_required(db_path):
+                raise ValueError("spawn failure mutation requires attempt CAS")
+        snapshot = conn.execute(
+            "SELECT current_run_id, claim_lock FROM tasks "
+            "WHERE id=? AND status='running' AND claim_lock IS NOT NULL",
+            (task_id,),
+        ).fetchone()
+        if snapshot is None or snapshot["current_run_id"] is None:
+            raise ValueError("spawn failure mutation requires a running attempt")
+        expected_run_id = int(snapshot["current_run_id"])
+        expected_claim_lock = str(snapshot["claim_lock"])
     blocked = False
     with write_txn(conn):
-        row = conn.execute(
-            "SELECT consecutive_failures, status, max_retries "
-            "FROM tasks WHERE id = ?", (task_id,),
-        ).fetchone()
+        if release_claim:
+            row = conn.execute(
+                "SELECT consecutive_failures, status, max_retries "
+                "FROM tasks WHERE id=? AND status='running' "
+                "AND current_run_id=? AND claim_lock IS ? AND worker_pid IS NULL",
+                (task_id, expected_run_id, expected_claim_lock),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT consecutive_failures, status, max_retries "
+                "FROM tasks WHERE id = ?", (task_id,),
+            ).fetchone()
         if row is None:
-            return False
+            return None if release_claim else False
         failures = int(row["consecutive_failures"]) + 1
         cur_status = row["status"]
 
@@ -6999,13 +7704,24 @@ def _record_task_failure(
             # Trip the breaker.
             if release_claim:
                 # Spawn path: still running, also clear claim state.
-                conn.execute(
+                updated = conn.execute(
                     "UPDATE tasks SET status = 'blocked', claim_lock = NULL, "
                     "claim_expires = NULL, worker_pid = NULL, "
+                    "worker_pid_starttime = NULL, "
                     "consecutive_failures = ?, last_failure_error = ? "
-                    "WHERE id = ? AND status IN ('running', 'ready')",
-                    (failures, error[:500], task_id),
+                    "WHERE id=? AND status='running' AND current_run_id=? "
+                    "AND claim_lock IS ? AND worker_pid IS NULL "
+                    "AND worker_pid_starttime IS NULL",
+                    (
+                        failures,
+                        error[:500],
+                        task_id,
+                        expected_run_id,
+                        expected_claim_lock,
+                    ),
                 )
+                if updated.rowcount != 1:
+                    return None
             else:
                 # Timeout/crash path: task is already at ``ready``
                 # with claim cleared; just flip to blocked + update
@@ -7047,13 +7763,24 @@ def _record_task_failure(
             # Below threshold.
             if release_claim:
                 # Spawn path: transition running → ready + clear claim.
-                conn.execute(
+                updated = conn.execute(
                     "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
                     "claim_expires = NULL, worker_pid = NULL, "
+                    "worker_pid_starttime = NULL, "
                     "consecutive_failures = ?, last_failure_error = ? "
-                    "WHERE id = ? AND status = 'running'",
-                    (failures, error[:500], task_id),
+                    "WHERE id=? AND status='running' AND current_run_id=? "
+                    "AND claim_lock IS ? AND worker_pid IS NULL "
+                    "AND worker_pid_starttime IS NULL",
+                    (
+                        failures,
+                        error[:500],
+                        task_id,
+                        expected_run_id,
+                        expected_claim_lock,
+                    ),
                 )
+                if updated.rowcount != 1:
+                    return None
             else:
                 # Timeout/crash path: task is already at ``ready`` via
                 # its own UPDATE. Just bookkeep the counter + last error.
@@ -7087,35 +7814,120 @@ def _record_spawn_failure(
     error: str,
     *,
     failure_limit: int = None,
-) -> bool:
+    expected_run_id: Optional[int] = None,
+    expected_claim_lock: Optional[str] = None,
+) -> Optional[bool]:
+    if expected_run_id is None or expected_claim_lock is None:
+        db_path = _connection_db_path(conn)
+        activated = False
+        if db_path is not None:
+            from . import kanban_writer as _writer
+
+            activated = _writer.is_writer_required(db_path)
+        if activated:
+            raise ValueError("activated spawn failure mutation requires attempt CAS")
+        current = conn.execute(
+            "SELECT current_run_id, claim_lock FROM tasks WHERE id=?",
+            (task_id,),
+        ).fetchone()
+        if current is None or current["current_run_id"] is None:
+            return None
+        expected_run_id = int(current["current_run_id"])
+        expected_claim_lock = current["claim_lock"]
     return _record_task_failure(
         conn, task_id, error,
         outcome="spawn_failed",
         failure_limit=failure_limit,
         release_claim=True,
         end_run=True,
+        expected_run_id=expected_run_id,
+        expected_claim_lock=expected_claim_lock,
     )
 
 
-def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int) -> None:
-    """Record the spawned child's pid + emit a ``spawned`` event.
+def _set_worker_pid(
+    conn: sqlite3.Connection,
+    task_id: str,
+    pid: int,
+    *,
+    worker_starttime: Optional[int] = None,
+    expected_run_id: Optional[int] = None,
+    expected_claim_lock: Optional[str] = None,
+) -> bool:
+    """Record a child PID only for the exact claimed attempt snapshot."""
+    db_path = _connection_db_path(conn)
+    if expected_run_id is None or expected_claim_lock is None:
+        activated = False
+        if db_path is not None:
+            from . import kanban_writer as _writer
 
-    The event's payload carries the pid so a human reading ``hermes kanban
-    tail`` can correlate log lines with OS-level traces without opening
-    the drawer.
-    """
+            activated = _writer.is_writer_required(db_path)
+        if activated:
+            raise ValueError("activated worker PID mutation requires attempt CAS")
+        current = conn.execute(
+            "SELECT current_run_id, claim_lock FROM tasks WHERE id=?",
+            (task_id,),
+        ).fetchone()
+        if current is None or current["current_run_id"] is None:
+            return False
+        expected_run_id = int(current["current_run_id"])
+        expected_claim_lock = current["claim_lock"]
     with write_txn(conn):
-        conn.execute(
-            "UPDATE tasks SET worker_pid = ? WHERE id = ?",
-            (int(pid), task_id),
+        snapshot = conn.execute(
+            "SELECT 1 FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
+            "WHERE t.id=? AND t.status='running' AND t.current_run_id=? "
+            "AND t.claim_lock IS ? AND t.worker_pid IS NULL "
+            "AND r.task_id=t.id AND r.status='running' AND r.ended_at IS NULL "
+            "AND r.claim_lock IS ? AND r.worker_pid IS NULL",
+            (
+                task_id,
+                expected_run_id,
+                expected_claim_lock,
+                expected_claim_lock,
+            ),
+        ).fetchone()
+        if snapshot is None:
+            return False
+        task_update = conn.execute(
+            "UPDATE tasks SET worker_pid=?, worker_pid_starttime=? "
+            "WHERE id=? AND status='running' "
+            "AND current_run_id=? AND claim_lock IS ? AND worker_pid IS NULL",
+            (
+                int(pid),
+                int(worker_starttime) if worker_starttime is not None else None,
+                task_id,
+                expected_run_id,
+                expected_claim_lock,
+            ),
         )
-        run_id = _current_run_id(conn, task_id)
-        if run_id is not None:
-            conn.execute(
-                "UPDATE task_runs SET worker_pid = ? WHERE id = ?",
-                (int(pid), run_id),
-            )
-        _append_event(conn, task_id, "spawned", {"pid": int(pid)}, run_id=run_id)
+        run_update = conn.execute(
+            "UPDATE task_runs SET worker_pid=?, worker_pid_starttime=? "
+            "WHERE id=? AND task_id=? "
+            "AND status='running' AND ended_at IS NULL "
+            "AND claim_lock IS ? AND worker_pid IS NULL",
+            (
+                int(pid),
+                int(worker_starttime) if worker_starttime is not None else None,
+                expected_run_id,
+                task_id,
+                expected_claim_lock,
+            ),
+        )
+        if task_update.rowcount != 1 or run_update.rowcount != 1:
+            raise RuntimeError("worker PID attempt CAS changed inside writer transaction")
+        _append_event(
+            conn,
+            task_id,
+            "spawned",
+            {
+                "pid": int(pid),
+                "pid_starttime": (
+                    int(worker_starttime) if worker_starttime is not None else None
+                ),
+            },
+            run_id=expected_run_id,
+        )
+    return True
 
 
 def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
@@ -7365,6 +8177,36 @@ def _record_respawn_guarded(
         _append_event(conn, task_id, "respawn_guarded", {"reason": reason})
 
 
+def _invoke_spawn_callback(
+    spawn,
+    task: Task,
+    workspace: str,
+    *,
+    board: Optional[str],
+    canonical_db_path: Path,
+):
+    """Invoke one spawn callback exactly once with supported keyword arguments."""
+    import inspect
+
+    try:
+        signature = inspect.signature(spawn)
+    except (TypeError, ValueError):
+        signature = None
+    kwargs: dict[str, Any] = {}
+    if signature is not None:
+        accepts_kwargs = any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in signature.parameters.values()
+        )
+        if "board" in signature.parameters or accepts_kwargs:
+            kwargs["board"] = board
+        if spawn is _default_spawn and (
+            "db_path" in signature.parameters or accepts_kwargs
+        ):
+            kwargs["db_path"] = canonical_db_path
+    return spawn(task, workspace, **kwargs)
+
+
 def dispatch_once(
     conn: sqlite3.Connection,
     *,
@@ -7395,23 +8237,15 @@ def dispatch_once(
     cross-process / cross-platform mechanics.
     """
     try:
-        db_path = kanban_db_path(board=board)
-    except Exception:
-        # Path resolution should never fail, but if it somehow does we
-        # must not lose the tick — fall through to an unguarded dispatch
-        # rather than dropping work.
-        return _dispatch_once_locked(
-            conn,
-            spawn_fn=spawn_fn,
-            ttl_seconds=ttl_seconds,
-            dry_run=dry_run,
-            max_spawn=max_spawn,
-            max_in_progress=max_in_progress,
-            failure_limit=failure_limit,
-            stale_timeout_seconds=stale_timeout_seconds,
-            board=board,
-            default_assignee=default_assignee,
-            max_in_progress_per_profile=max_in_progress_per_profile,
+        db_path = _canonical_dispatch_db_path(conn, board=board)
+    except Exception as exc:
+        raise DispatchQuarantinedError(
+            "cannot resolve canonical dispatch database identity"
+        ) from exc
+    if _dispatch_quarantine_active(db_path):
+        raise DispatchQuarantinedError(
+            f"dispatch quarantined pending worker reconciliation: "
+            f"{_dispatch_quarantine_path(db_path)}"
         )
     with _dispatch_tick_lock(db_path) as held:
         if not held:
@@ -7687,8 +8521,12 @@ def _dispatch_once_locked(
                 workspace = resolve_workspace(claimed, board=board)
         except Exception as exc:
             auto = _record_spawn_failure(
-                conn, claimed.id, f"workspace: {exc}",
+                conn,
+                claimed.id,
+                f"workspace: {exc}",
                 failure_limit=failure_limit,
+                expected_run_id=claimed.current_run_id,
+                expected_claim_lock=claimed.claim_lock,
             )
             if auto:
                 result.auto_blocked.append(claimed.id)
@@ -7699,21 +8537,66 @@ def _dispatch_once_locked(
             set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
         _maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
         _spawn = spawn_fn if spawn_fn is not None else _default_spawn
+        quarantine_identity = _arm_dispatch_quarantine(
+            _canonical_dispatch_db_path(conn, board=board),
+            task_id=claimed.id,
+            run_id=claimed.current_run_id,
+            claim_lock=claimed.claim_lock,
+            worker_pid=None,
+        )
         try:
-            # Back-compat: older spawn_fn signatures accept only
-            # (task, workspace). Test stubs in the suite rely on that.
-            # Introspect the callable and pass `board` only when supported.
-            import inspect
-            try:
-                sig = inspect.signature(_spawn)
-                if "board" in sig.parameters:
-                    pid = _spawn(claimed, str(workspace), board=board)
-                else:
-                    pid = _spawn(claimed, str(workspace))
-            except (TypeError, ValueError):
-                pid = _spawn(claimed, str(workspace))
+            pid = _invoke_spawn_callback(
+                _spawn,
+                claimed,
+                str(workspace),
+                board=board,
+                canonical_db_path=_canonical_dispatch_db_path(conn, board=board),
+            )
             if pid:
-                _set_worker_pid(conn, claimed.id, int(pid))
+                if isinstance(pid, _SpawnedWorkerIdentity):
+                    worker_starttime = pid.starttime
+                    pid = pid.pid
+                else:
+                    worker_starttime = _proc_starttime(int(pid))
+                try:
+                    recorded = _set_worker_pid(
+                        conn,
+                        claimed.id,
+                        int(pid),
+                        worker_starttime=worker_starttime,
+                        expected_run_id=claimed.current_run_id,
+                        expected_claim_lock=claimed.claim_lock,
+                    )
+                except Exception as exc:
+                    termination = _terminate_reclaimed_worker(
+                        int(pid),
+                        claimed.claim_lock,
+                        expected_starttime=worker_starttime,
+                    )
+                    if termination.get("terminated"):
+                        raise _SpawnFailedWithoutLiveChildError(
+                            f"worker PID persistence failed after child {pid} stopped"
+                        ) from exc
+                    raise DispatchQuarantinedError(
+                        f"worker {pid} may be live after PID persistence failure"
+                    ) from exc
+                if not recorded:
+                    termination = _terminate_reclaimed_worker(
+                        int(pid),
+                        claimed.claim_lock,
+                        expected_starttime=worker_starttime,
+                    )
+                    if termination.get("terminated"):
+                        _clear_dispatch_quarantine(quarantine_identity)
+                        continue
+                    raise DispatchQuarantinedError(
+                        f"worker {pid} may be live after PID CAS miss"
+                    )
+                _clear_dispatch_quarantine(quarantine_identity)
+            else:
+                raise DispatchQuarantinedError(
+                    "spawn callback returned without a process identity"
+                )
             # NOTE: we intentionally do NOT reset consecutive_failures
             # here. A successful spawn proves the worker can start but
             # doesn't prove the run will succeed. Under unified
@@ -7730,13 +8613,60 @@ def _dispatch_once_locked(
                 _per_profile_running[claimed.assignee] = (
                     _per_profile_running.get(claimed.assignee, 0) + 1
                 )
-        except Exception as exc:
+        except _UnidentifiedWorkerSurvivedError as exc:
+            recorded_unidentified_pid = _set_worker_pid(
+                conn,
+                claimed.id,
+                exc.pid,
+                worker_starttime=None,
+                expected_run_id=claimed.current_run_id,
+                expected_claim_lock=claimed.claim_lock,
+            )
+            if not recorded_unidentified_pid:
+                raise DispatchQuarantinedError(
+                    f"unidentified worker {exc.pid} survived PID CAS miss"
+                )
+            deferred_unidentified_worker = _defer_stale_claim_mutation(
+                conn,
+                claimed.id,
+                expected_run_id=claimed.current_run_id,
+                expected_claim_lock=claimed.claim_lock,
+                expected_worker_pid=exc.pid,
+                expected_worker_starttime=None,
+                expected_claim_expires=claimed.claim_expires,
+                expected_last_heartbeat_at=claimed.last_heartbeat_at,
+                now=int(time.time()),
+                termination={
+                    "worker_pid": exc.pid,
+                    "identity_unavailable": True,
+                    "termination_attempted": True,
+                    "terminated": False,
+                },
+                reason="spawn_identity_unavailable_worker_survived",
+            )
+            if not deferred_unidentified_worker:
+                raise DispatchQuarantinedError(
+                    f"unidentified worker {exc.pid} survived defer CAS miss"
+                )
+            _clear_dispatch_quarantine(quarantine_identity)
+        except _SpawnFailedWithoutLiveChildError as exc:
+            _clear_dispatch_quarantine(quarantine_identity)
             auto = _record_spawn_failure(
-                conn, claimed.id, str(exc),
+                conn,
+                claimed.id,
+                str(exc),
                 failure_limit=failure_limit,
+                expected_run_id=claimed.current_run_id,
+                expected_claim_lock=claimed.claim_lock,
             )
             if auto:
                 result.auto_blocked.append(claimed.id)
+        except DispatchQuarantinedError:
+            raise
+        except Exception as exc:
+            raise DispatchQuarantinedError(
+                f"spawn outcome unknown for task {claimed.id}"
+            ) from exc
 
     # ---- review column dispatch ----
     # Review tasks are tasks that a worker moved to 'review' after
@@ -7779,8 +8709,12 @@ def _dispatch_once_locked(
                 workspace = resolve_workspace(claimed, board=board)
         except Exception as exc:
             auto = _record_spawn_failure(
-                conn, claimed.id, f"workspace: {exc}",
+                conn,
+                claimed.id,
+                f"workspace: {exc}",
                 failure_limit=failure_limit,
+                expected_run_id=claimed.current_run_id,
+                expected_claim_lock=claimed.claim_lock,
             )
             if auto:
                 result.auto_blocked.append(claimed.id)
@@ -7797,27 +8731,122 @@ def _dispatch_once_locked(
         # review agent needs.
         claimed.skills = ["sdlc-review"]
         _spawn = spawn_fn if spawn_fn is not None else _default_spawn
+        quarantine_identity = _arm_dispatch_quarantine(
+            _canonical_dispatch_db_path(conn, board=board),
+            task_id=claimed.id,
+            run_id=claimed.current_run_id,
+            claim_lock=claimed.claim_lock,
+            worker_pid=None,
+        )
         try:
-            import inspect
-            try:
-                sig = inspect.signature(_spawn)
-                if "board" in sig.parameters:
-                    pid = _spawn(claimed, str(workspace), board=board)
-                else:
-                    pid = _spawn(claimed, str(workspace))
-            except (TypeError, ValueError):
-                pid = _spawn(claimed, str(workspace))
+            pid = _invoke_spawn_callback(
+                _spawn,
+                claimed,
+                str(workspace),
+                board=board,
+                canonical_db_path=_canonical_dispatch_db_path(conn, board=board),
+            )
             if pid:
-                _set_worker_pid(conn, claimed.id, int(pid))
+                if isinstance(pid, _SpawnedWorkerIdentity):
+                    worker_starttime = pid.starttime
+                    pid = pid.pid
+                else:
+                    worker_starttime = _proc_starttime(int(pid))
+                try:
+                    recorded = _set_worker_pid(
+                        conn,
+                        claimed.id,
+                        int(pid),
+                        worker_starttime=worker_starttime,
+                        expected_run_id=claimed.current_run_id,
+                        expected_claim_lock=claimed.claim_lock,
+                    )
+                except Exception as exc:
+                    termination = _terminate_reclaimed_worker(
+                        int(pid),
+                        claimed.claim_lock,
+                        expected_starttime=worker_starttime,
+                    )
+                    if termination.get("terminated"):
+                        raise _SpawnFailedWithoutLiveChildError(
+                            f"worker PID persistence failed after child {pid} stopped"
+                        ) from exc
+                    raise DispatchQuarantinedError(
+                        f"worker {pid} may be live after PID persistence failure"
+                    ) from exc
+                if not recorded:
+                    termination = _terminate_reclaimed_worker(
+                        int(pid),
+                        claimed.claim_lock,
+                        expected_starttime=worker_starttime,
+                    )
+                    if termination.get("terminated"):
+                        _clear_dispatch_quarantine(quarantine_identity)
+                        continue
+                    raise DispatchQuarantinedError(
+                        f"worker {pid} may be live after PID CAS miss"
+                    )
+                _clear_dispatch_quarantine(quarantine_identity)
+            else:
+                raise DispatchQuarantinedError(
+                    "spawn callback returned without a process identity"
+                )
             result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
             spawned += 1
-        except Exception as exc:
+        except _UnidentifiedWorkerSurvivedError as exc:
+            recorded_unidentified_pid = _set_worker_pid(
+                conn,
+                claimed.id,
+                exc.pid,
+                worker_starttime=None,
+                expected_run_id=claimed.current_run_id,
+                expected_claim_lock=claimed.claim_lock,
+            )
+            if not recorded_unidentified_pid:
+                raise DispatchQuarantinedError(
+                    f"unidentified worker {exc.pid} survived PID CAS miss"
+                )
+            deferred_unidentified_worker = _defer_stale_claim_mutation(
+                conn,
+                claimed.id,
+                expected_run_id=claimed.current_run_id,
+                expected_claim_lock=claimed.claim_lock,
+                expected_worker_pid=exc.pid,
+                expected_worker_starttime=None,
+                expected_claim_expires=claimed.claim_expires,
+                expected_last_heartbeat_at=claimed.last_heartbeat_at,
+                now=int(time.time()),
+                termination={
+                    "worker_pid": exc.pid,
+                    "identity_unavailable": True,
+                    "termination_attempted": True,
+                    "terminated": False,
+                },
+                reason="spawn_identity_unavailable_worker_survived",
+            )
+            if not deferred_unidentified_worker:
+                raise DispatchQuarantinedError(
+                    f"unidentified worker {exc.pid} survived defer CAS miss"
+                )
+            _clear_dispatch_quarantine(quarantine_identity)
+        except _SpawnFailedWithoutLiveChildError as exc:
+            _clear_dispatch_quarantine(quarantine_identity)
             auto = _record_spawn_failure(
-                conn, claimed.id, str(exc),
+                conn,
+                claimed.id,
+                str(exc),
                 failure_limit=failure_limit,
+                expected_run_id=claimed.current_run_id,
+                expected_claim_lock=claimed.claim_lock,
             )
             if auto:
                 result.auto_blocked.append(claimed.id)
+        except DispatchQuarantinedError:
+            raise
+        except Exception as exc:
+            raise DispatchQuarantinedError(
+                f"spawn outcome unknown for task {claimed.id}"
+            ) from exc
     return result
 
 
@@ -8083,12 +9112,78 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
         return None
 
 
+class _SpawnFailedWithoutLiveChildError(RuntimeError):
+    """Spawn failed before a child existed, or after it was confirmed stopped."""
+
+
+class _UnidentifiedWorkerSurvivedError(RuntimeError):
+    """A just-spawned child lacks identity and could not be stopped."""
+
+    def __init__(self, pid: int, detail: str):
+        self.pid = int(pid)
+        super().__init__(detail)
+
+
+class _SpawnedWorkerIdentity(int):
+    """Backward-compatible PID integer carrying a captured starttime."""
+
+    starttime: Optional[int]
+
+    def __new__(cls, pid: int, starttime: Optional[int]):
+        instance = int.__new__(cls, int(pid))
+        instance.starttime = starttime
+        return instance
+
+    @property
+    def pid(self) -> int:
+        return int(self)
+
+
+def _capture_spawned_worker_identity(process) -> _SpawnedWorkerIdentity:
+    """Return a process identity, stopping a Linux child if /proc is unreadable."""
+    pid = int(process.pid)
+    starttime = _proc_starttime(pid)
+    if sys.platform != "linux" or starttime is not None:
+        return _SpawnedWorkerIdentity(pid=pid, starttime=starttime)
+
+    termination_error: BaseException | None = None
+    try:
+        process.terminate()
+    except Exception as exc:
+        termination_error = exc
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+            process.wait(timeout=2)
+        except Exception as exc:
+            termination_error = exc
+    except Exception as exc:
+        termination_error = exc
+
+    try:
+        child_still_live = process.poll() is None
+    except Exception as exc:
+        termination_error = exc
+        child_still_live = True
+    if child_still_live:
+        detail = (
+            f"spawned worker {pid} identity unavailable and survived termination"
+        )
+        raise _UnidentifiedWorkerSurvivedError(pid, detail) from termination_error
+    raise _SpawnFailedWithoutLiveChildError(
+        f"spawned worker {pid} identity unavailable; child stopped fail-closed"
+    ) from termination_error
+
+
 def _default_spawn(
     task: Task,
     workspace: str,
     *,
     board: Optional[str] = None,
-) -> Optional[int]:
+    db_path: Optional[Path] = None,
+) -> Optional[_SpawnedWorkerIdentity]:
     """Fire-and-forget ``hermes -p <profile> chat -q ...`` subprocess.
 
     Returns the spawned child's PID so the dispatcher can detect crashes
@@ -8096,10 +9191,10 @@ def _default_spawn(
     via the ``complete`` / ``block`` transitions the worker writes itself;
     the PID check is a safety net for crashes, OOM kills, and Ctrl+C.
 
-    ``board`` pins the child's kanban context to that board: the child's
-    ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_BOARD`` / workspaces_root env
-    vars all resolve to the same board the dispatcher claimed the task
-    from. Workers cannot accidentally see other boards.
+    ``board`` pins the child's workspace/board context. ``db_path`` pins the
+    exact canonical database identity held by the dispatcher's connection;
+    this is required when an explicit connection path differs from global
+    board resolution.
     """
     import subprocess
     if not task.assignee:
@@ -8179,7 +9274,9 @@ def _default_spawn(
     # dispatcher's. Belt-and-braces with the `get_default_hermes_root()`
     # resolution in `kanban_home()` — symmetric resolution is the norm,
     # but unusual symlink / Docker layouts are caught here too.
-    env["HERMES_KANBAN_DB"] = str(kanban_db_path(board=board))
+    env["HERMES_KANBAN_DB"] = str(
+        (db_path or kanban_db_path(board=board)).resolve(strict=False)
+    )
     env["HERMES_KANBAN_WORKSPACES_ROOT"] = str(workspaces_root(board=board))
     # Board slug — the final defense-in-depth pin. If the worker ever
     # resolves kanban paths without the DB / workspaces env vars, the
@@ -8251,18 +9348,23 @@ def _default_spawn(
             start_new_session=True,
             creationflags=subprocess.CREATE_NO_WINDOW if _IS_WINDOWS else 0,
         )
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
         log_f.close()
-        raise RuntimeError(
+        raise _SpawnFailedWithoutLiveChildError(
             "`hermes` executable not found on PATH. "
             "Install Hermes Agent or activate its venv before running the kanban dispatcher."
-        )
+        ) from exc
+    except Exception as exc:
+        log_f.close()
+        raise _SpawnFailedWithoutLiveChildError(
+            f"worker process was not started: {exc}"
+        ) from exc
     # NOTE: we intentionally do NOT close log_f here — we want Popen's
     # child process to keep writing after this function returns.  The
     # handle is kept alive by the child's inheritance.  The parent's
     # reference goes out of scope and is GC'd, but the OS-level FD stays
     # open in the child until the child exits.
-    return proc.pid
+    return _capture_spawned_worker_identity(proc)
 
 
 # ---------------------------------------------------------------------------

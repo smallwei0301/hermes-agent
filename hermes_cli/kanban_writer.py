@@ -46,7 +46,12 @@ from hermes_cli import kanban_db as kb
 
 PROTOCOL_VERSION = 2
 MAX_FRAME_BYTES = 1024 * 1024
+MAX_VALUE_DEPTH = 64
+MAX_VALUE_NODES = 10_000
+MAX_COLLECTION_ITEMS = 10_000
+MAX_STRING_CHARS = 256 * 1024
 SERVER_PEER_TIMEOUT_SECONDS = 1.0
+CLIENT_RPC_TIMEOUT_SECONDS = 5.0
 
 REQUEST_FIELDS = frozenset(
     {
@@ -107,16 +112,18 @@ RPC_MUTATIONS = (
     "unlink_tasks",
     "add_comment",
     "add_attachment",
-    "delete_attachment",
+    "_delete_attachment_mutation",
     "recompute_ready",
-    "claim_task",
+    "_claim_task_mutation",
     "claim_review_task",
     "heartbeat_claim",
-    "release_stale_claims",
-    "reclaim_task",
+    "_extend_stale_claim_mutation",
+    "_defer_stale_claim_mutation",
+    "_reclaim_stale_claim_mutation",
+    "_reclaim_task_mutation",
     "_complete_task_mutation",
     "edit_completed_task_result",
-    "block_task",
+    "_block_task_mutation",
     "promote_task",
     "unblock_task",
     "specify_triage_task",
@@ -133,9 +140,9 @@ RPC_MUTATIONS = (
     "_record_respawn_guarded",
     "_record_spawn_failure",
     "_record_scratch_tip_event",
-    "enforce_max_runtime",
-    "detect_stale_running",
-    "detect_crashed_workers",
+    "_record_runtime_timeout_mutation",
+    "_record_stale_reclaim_mutation",
+    "_record_dead_worker_mutation",
     "add_notify_sub",
     "remove_notify_sub",
     "claim_unseen_events_for_sub",
@@ -143,12 +150,34 @@ RPC_MUTATIONS = (
     "rewind_notify_cursor",
     "gc_events",
 )
+DISPATCHER_MAINTENANCE_RPC_MUTATIONS = (
+    "_assign_default_assignee",
+    "_defer_stale_claim_mutation",
+    "_extend_stale_claim_mutation",
+    "_record_dead_worker_mutation",
+    "_record_respawn_guarded",
+    "_record_runtime_timeout_mutation",
+    "_record_scratch_tip_event",
+    "_record_spawn_failure",
+    "_record_stale_reclaim_mutation",
+    "_reclaim_stale_claim_mutation",
+    "_reclaim_task_mutation",
+    "_set_worker_pid",
+    "advance_notify_cursor",
+    "claim_unseen_events_for_sub",
+    "gc_events",
+    "rewind_notify_cursor",
+)
+BUSINESS_RPC_MUTATIONS = tuple(
+    operation
+    for operation in RPC_MUTATIONS
+    if operation not in DISPATCHER_MAINTENANCE_RPC_MUTATIONS
+)
+
 OWNER_ONLY_DML_HELPERS = (
     "_append_event",
-    "_claim_task_mutation",
     "_end_run",
     "_synthesize_ended_run",
-    "_defer_reclaim_for_live_worker",
     "_record_task_failure",
     "_clear_failure_counter",
 )
@@ -161,7 +190,7 @@ DYNAMIC_SQL_FUNCTIONS = (
     "_sqlite_connect",
     "_table_has_drifted",
     "_verify_created_cards",
-    "block_task",
+    "_block_task_mutation",
     "connect",
     "create_task",
     "decompose_triage_task",
@@ -180,19 +209,39 @@ DYNAMIC_SQL_FUNCTIONS = (
 # narrow writer-owned mutations in a later task.
 SAFE_CANONICAL_RPC_MUTATIONS = (
     "_assign_default_assignee",
+    "_block_task_mutation",
     "_complete_task_mutation",
+    "_defer_stale_claim_mutation",
+    "_extend_stale_claim_mutation",
+    "_record_dead_worker_mutation",
+    "_reclaim_stale_claim_mutation",
     "_record_respawn_guarded",
+    "_record_runtime_timeout_mutation",
     "_record_scratch_tip_event",
     "_record_spawn_failure",
+    "_record_stale_reclaim_mutation",
+    "_reclaim_task_mutation",
     "_set_worker_pid",
-    "claim_task",
+    "claim_review_task",
+    "_claim_task_mutation",
     "create_task",
     "assign_task",
     "link_tasks",
     "unlink_tasks",
     "add_comment",
     "add_attachment",
+    "_delete_attachment_mutation",
     "recompute_ready",
+    "archive_task",
+    "decompose_triage_task",
+    "delete_archived_task",
+    "delete_task",
+    "gc_events",
+    "heartbeat_claim",
+    "heartbeat_worker",
+    "promote_task",
+    "specify_triage_task",
+    "unblock_task",
     "edit_completed_task_result",
     "set_workspace_path",
     "set_branch_name",
@@ -332,28 +381,84 @@ def writer_socket_path(db_path: Path | str) -> Path:
         return candidate
     digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:32]
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
-    return runtime / f"hermes-kanban-{os.getuid()}-{digest}.sock"
+    private_runtime = runtime / f"hermes-kanban-{os.getuid()}"
+    fallback = private_runtime / f"{digest}.sock"
+    if len(os.fsencode(fallback)) < 100:
+        return fallback
+    return Path("/tmp") / f"hermes-kanban-{os.getuid()}" / f"{digest}.sock"
 
 
-_OWNER: contextvars.ContextVar[tuple[str, int, int] | None] = contextvars.ContextVar(
+@dataclasses.dataclass(frozen=True)
+class _WriterOwnerLease:
+    service: Any
+    db_path: str
+    pid: int
+    thread_id: int
+    owner_handle: Any
+    owner_dev: int
+    owner_ino: int
+
+
+_OWNER: contextvars.ContextVar[_WriterOwnerLease | None] = contextvars.ContextVar(
     "kanban_writer_owner", default=None
 )
 
 
 @contextlib.contextmanager
-def writer_owner(db_path: Path | str) -> Iterator[None]:
-    """Grant physical DML only to this exact path/process/thread context."""
-    identity = (str(_resolved(db_path)), os.getpid(), threading.get_ident())
-    token = _OWNER.set(identity)
+def _service_writer_owner(
+    service: Any,
+    owner_handle: Any,
+) -> Iterator[None]:
+    """Install a lease tied to the service's already-locked owner file."""
+    if not getattr(service, "_owner_lock_acquired", False):
+        raise WriterUnavailableError("writer owner lock is not held")
+    if getattr(service, "_owner_handle", None) is not owner_handle:
+        raise WriterUnavailableError("writer owner handle mismatch")
+    owner_stat = os.fstat(owner_handle.fileno())
+    lease = _WriterOwnerLease(
+        service=service,
+        db_path=str(_resolved(service.db_path)),
+        pid=os.getpid(),
+        thread_id=threading.get_ident(),
+        owner_handle=owner_handle,
+        owner_dev=owner_stat.st_dev,
+        owner_ino=owner_stat.st_ino,
+    )
+    service._owner_lease = lease
+    token = _OWNER.set(lease)
     try:
         yield
     finally:
         _OWNER.reset(token)
+        if getattr(service, "_owner_lease", None) is lease:
+            service._owner_lease = None
 
 
 def is_writer_owner(db_path: Path | str) -> bool:
-    identity = (str(_resolved(db_path)), os.getpid(), threading.get_ident())
-    return _OWNER.get() == identity
+    lease = _OWNER.get()
+    if not isinstance(lease, _WriterOwnerLease):
+        return False
+    if (
+        lease.db_path != str(_resolved(db_path))
+        or lease.pid != os.getpid()
+        or lease.thread_id != threading.get_ident()
+        or getattr(lease.service, "_owner_lease", None) is not lease
+        or not getattr(lease.service, "_owner_lock_acquired", False)
+        or getattr(lease.service, "_owner_handle", None) is not lease.owner_handle
+    ):
+        return False
+    try:
+        held = os.fstat(lease.owner_handle.fileno())
+        pathname = writer_owner_lock_path(db_path).lstat()
+    except (OSError, ValueError):
+        return False
+    return (
+        stat.S_ISREG(held.st_mode)
+        and held.st_dev == lease.owner_dev == pathname.st_dev
+        and held.st_ino == lease.owner_ino == pathname.st_ino
+        and pathname.st_uid == os.getuid()
+        and stat.S_IMODE(pathname.st_mode) == 0o600
+    )
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -429,39 +534,76 @@ def encode_value(value: Any) -> Any:
     )
 
 
+@dataclasses.dataclass
+class _DecodeBudget:
+    nodes: int = 0
+
+
 def decode_value(value: Any) -> Any:
-    if value is None or type(value) in (str, bool, int):
+    return _decode_value(value, depth=0, budget=_DecodeBudget())
+
+
+def _decode_value(value: Any, *, depth: int, budget: _DecodeBudget) -> Any:
+    if depth > MAX_VALUE_DEPTH:
+        raise WriterProtocolError("IPC value exceeds nesting depth")
+    budget.nodes += 1
+    if budget.nodes > MAX_VALUE_NODES:
+        raise WriterProtocolError("IPC value exceeds node limit")
+    if value is None or type(value) in (bool, int):
+        return value
+    if type(value) is str:
+        if len(value) > MAX_STRING_CHARS:
+            raise WriterProtocolError("IPC string exceeds size limit")
         return value
     if type(value) is float:
         if not math.isfinite(value):
             raise WriterProtocolError("non-finite value")
         return value
     if isinstance(value, list):
-        return [decode_value(item) for item in value]
+        if len(value) > MAX_COLLECTION_ITEMS:
+            raise WriterProtocolError("IPC collection exceeds item limit")
+        return [
+            _decode_value(item, depth=depth + 1, budget=budget)
+            for item in value
+        ]
     if not isinstance(value, dict) or set(value) != {"$type", "value"}:
         raise WriterProtocolError("malformed tagged IPC value")
     tag = value["$type"]
     body = value["value"]
     if tag == "Path" and type(body) is str:
-        return Path(body)
+        decoded_path = _decode_value(body, depth=depth + 1, budget=budget)
+        return Path(decoded_path)
     if tag == "tuple" and isinstance(body, list):
-        return tuple(decode_value(item) for item in body)
+        if len(body) > MAX_COLLECTION_ITEMS:
+            raise WriterProtocolError("IPC collection exceeds item limit")
+        return tuple(
+            _decode_value(item, depth=depth + 1, budget=budget)
+            for item in body
+        )
     if tag == "dict" and isinstance(body, list):
+        if len(body) > MAX_COLLECTION_ITEMS:
+            raise WriterProtocolError("IPC collection exceeds item limit")
+        budget.nodes += len(body)
+        if budget.nodes > MAX_VALUE_NODES:
+            raise WriterProtocolError("IPC value exceeds node limit")
         result: dict[str, Any] = {}
         for pair in body:
             if (
                 not isinstance(pair, list)
                 or len(pair) != 2
                 or type(pair[0]) is not str
+                or len(pair[0]) > MAX_STRING_CHARS
                 or pair[0] in result
             ):
                 raise WriterProtocolError("malformed IPC dictionary")
-            result[pair[0]] = decode_value(pair[1])
+            result[pair[0]] = _decode_value(
+                pair[1], depth=depth + 1, budget=budget
+            )
         return result
     classes = {item.__name__: item for item in (kb.Task, kb.Run, kb.Attachment, kb.Event)}
     cls = classes.get(tag)
     if cls is not None:
-        fields = decode_value(body)
+        fields = _decode_value(body, depth=depth + 1, budget=budget)
         if not isinstance(fields, dict):
             raise WriterProtocolError("malformed IPC dataclass")
         try:
@@ -510,6 +652,38 @@ def _fsync_parent(path: Path) -> None:
         os.close(descriptor)
 
 
+def _ensure_private_runtime_dir(path: Path) -> None:
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    try:
+        metadata = path.lstat()
+    except OSError as exc:
+        raise WriterUnavailableError(f"writer runtime directory unavailable at {path}") from exc
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid != os.getuid()
+        or stat.S_IMODE(metadata.st_mode) != 0o700
+    ):
+        raise WriterUnavailableError(f"unsafe writer runtime directory at {path}")
+
+
+def _validate_replaceable_private_artifact(path: Path, *, label: str) -> None:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != os.getuid()
+        or stat.S_IMODE(metadata.st_mode) != 0o600
+    ):
+        raise WriterUnavailableError(
+            f"refusing to replace unsafe private {label} artifact {path}"
+        )
+
+
 def _atomic_private_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
@@ -530,6 +704,20 @@ def _atomic_private_text(path: Path, text: str) -> None:
             temporary.unlink()
 
 
+def _artifact_identity(path: Path) -> tuple[int, int]:
+    metadata = path.lstat()
+    return metadata.st_dev, metadata.st_ino
+
+
+def _unlink_owned_artifact(path: Path, identity: tuple[int, int]) -> None:
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return
+    if (current.st_dev, current.st_ino) == identity:
+        path.unlink()
+
+
 def _read_private_text(path: Path, *, label: str) -> str:
     try:
         metadata = path.lstat()
@@ -547,7 +735,20 @@ def _read_private_text(path: Path, *, label: str) -> str:
     try:
         descriptor = os.open(path, flags)
         try:
+            opened = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or opened.st_uid != os.getuid()
+                or opened.st_mode & 0o077
+                or opened.st_dev != metadata.st_dev
+                or opened.st_ino != metadata.st_ino
+            ):
+                raise WriterUnavailableError(
+                    f"private {label} identity changed while opening {path}"
+                )
             raw = os.read(descriptor, MAX_FRAME_BYTES + 1)
+            if len(raw) > MAX_FRAME_BYTES:
+                raise WriterUnavailableError(f"private {label} exceeds size limit")
         finally:
             os.close(descriptor)
         return raw.decode("utf-8").strip()
@@ -618,15 +819,147 @@ def _validate_request(value: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-def _same_uid(peer: socket.socket) -> bool:
+@dataclasses.dataclass(frozen=True)
+class PeerCredentials:
+    pid: int
+    uid: int
+    gid: int
+
+
+def _peer_credentials(peer: socket.socket) -> PeerCredentials | None:
     if not hasattr(socket, "SO_PEERCRED"):
-        return True
+        return None
     try:
         credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-        _pid, uid, _gid = struct.unpack("3i", credentials)
-        return uid == os.getuid()
+        pid, uid, gid = struct.unpack("3i", credentials)
+        return PeerCredentials(pid=pid, uid=uid, gid=gid)
+    except (OSError, struct.error):
+        return None
+
+
+def _pid_has_locked_file_identity(
+    pid: int,
+    device: int,
+    inode: int,
+    proc_lock_identity: str,
+) -> bool:
+    """Confirm one exact artifact FD owns the matching /proc/locks record."""
+    try:
+        entries = list(Path(f"/proc/{int(pid)}/fd").iterdir())
     except OSError:
         return False
+    for entry in entries:
+        try:
+            metadata = entry.stat()
+        except OSError:
+            continue
+        if metadata.st_dev != device or metadata.st_ino != inode:
+            continue
+        try:
+            fdinfo = Path(f"/proc/{int(pid)}/fdinfo/{entry.name}").read_text(
+                encoding="ascii"
+            )
+        except OSError:
+            continue
+        for line in fdinfo.splitlines():
+            fields = line.split()
+            if (
+                len(fields) >= 7
+                and fields[0] == "lock:"
+                and fields[2] == "FLOCK"
+                and fields[4] == "WRITE"
+                and int(fields[5]) == int(pid)
+                and fields[6] == proc_lock_identity
+            ):
+                return True
+    return False
+
+
+def _dispatcher_lock_inode_for_peer(
+    peer: PeerCredentials | None,
+) -> int | None:
+    if peer is None or peer.uid != os.getuid() or sys.platform != "linux":
+        return None
+    lock_path = kb.kanban_home() / "kanban" / ".dispatcher.lock"
+    try:
+        path_metadata = lock_path.lstat()
+    except OSError:
+        return None
+    if (
+        not stat.S_ISREG(path_metadata.st_mode)
+        or path_metadata.st_uid != os.getuid()
+        or stat.S_IMODE(path_metadata.st_mode) != 0o600
+    ):
+        return None
+    flags = os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(lock_path, flags)
+    except OSError:
+        return None
+    try:
+        opened = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_uid != os.getuid()
+            or stat.S_IMODE(opened.st_mode) != 0o600
+            or opened.st_dev != path_metadata.st_dev
+            or opened.st_ino != path_metadata.st_ino
+        ):
+            return None
+        import fcntl
+
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        except OSError:
+            return None
+        else:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            return None
+        owners: list[int] = []
+        try:
+            with open("/proc/locks", "r", encoding="ascii") as locks:
+                for line in locks:
+                    fields = line.split()
+                    if len(fields) < 6:
+                        continue
+                    device_fields = fields[5].split(":")
+                    if len(device_fields) != 3:
+                        continue
+                    lock_inode = int(device_fields[2], 10)
+                    owner_pid = int(fields[4])
+                    if (
+                        fields[1] == "FLOCK"
+                        and fields[3] == "WRITE"
+                        and lock_inode == opened.st_ino
+                        and _pid_has_locked_file_identity(
+                            owner_pid,
+                            opened.st_dev,
+                            opened.st_ino,
+                            fields[5],
+                        )
+                    ):
+                        owners.append(owner_pid)
+        except (OSError, ValueError):
+            return None
+        try:
+            final_path_metadata = lock_path.lstat()
+        except OSError:
+            return None
+        if (
+            not stat.S_ISREG(final_path_metadata.st_mode)
+            or final_path_metadata.st_uid != os.getuid()
+            or stat.S_IMODE(final_path_metadata.st_mode) != 0o600
+            or (final_path_metadata.st_dev, final_path_metadata.st_ino)
+            != (opened.st_dev, opened.st_ino)
+        ):
+            return None
+        return opened.st_ino if owners == [peer.pid] else None
+    finally:
+        os.close(descriptor)
 
 
 def _error_response(exc: BaseException, request_id: str = "") -> dict[str, Any]:
@@ -658,11 +991,30 @@ class KanbanWriterService:
         self.board = board
         self.timeout_seconds = max(0.05, float(timeout_seconds))
         self._stopping = threading.Event()
+        self._owner_handle: Any | None = None
+        self._owner_lock_acquired = False
+        self._owner_lease: _WriterOwnerLease | None = None
 
     def stop(self) -> None:
         self._stopping.set()
 
-    def _execute(self, conn: sqlite3.Connection, request: dict[str, Any]) -> Any:
+    def _execute(
+        self,
+        conn: sqlite3.Connection,
+        request: dict[str, Any],
+        peer_credentials: PeerCredentials | None,
+    ) -> Any:
+        _validate_requirement(self.db_path)
+        operation = request["operation"]
+        if operation not in RPC_MUTATIONS:
+            raise WriterProtocolError(f"operation is not registered: {operation}")
+        dispatcher_lock_inode: int | None = None
+        if operation in DISPATCHER_MAINTENANCE_RPC_MUTATIONS:
+            dispatcher_lock_inode = _dispatcher_lock_inode_for_peer(peer_credentials)
+            if dispatcher_lock_inode is None:
+                raise WriterAuthenticationError(
+                    "dispatcher maintenance authorization rejected"
+                )
         inode = self.db_path.stat().st_ino
         schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
         if request["version"] != PROTOCOL_VERSION:
@@ -721,8 +1073,17 @@ class KanbanWriterService:
                 "INSERT INTO kanban_writer_requests "
                 "(request_id, protocol_version, db_path, db_inode, schema_version, "
                 "board, actor_profile, source, operation, payload_json, response_json, "
-                "writer_pid, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (request["request_id"], *identity, response_json, os.getpid(), int(time.time())),
+                "writer_pid, peer_pid, dispatcher_lock_inode, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    request["request_id"],
+                    *identity,
+                    response_json,
+                    os.getpid(),
+                    peer_credentials.pid if peer_credentials is not None else None,
+                    dispatcher_lock_inode,
+                    int(time.time()),
+                ),
             )
             return result
 
@@ -735,14 +1096,20 @@ class KanbanWriterService:
         request_id = ""
         try:
             peer.settimeout(self.timeout_seconds)
-            if not _same_uid(peer):
+            peer_credentials = _peer_credentials(peer)
+            if (
+                peer_credentials is not None
+                and peer_credentials.uid != os.getuid()
+            ) or (
+                peer_credentials is None and hasattr(socket, "SO_PEERCRED")
+            ):
                 raise WriterAuthenticationError("peer UID is not allowed")
             request = _validate_request(recv_frame(peer))
             request_id = request["request_id"]
             supplied = request["authentication_token"]
             if not hmac.compare_digest(supplied, token):
                 raise WriterAuthenticationError("writer authentication rejected")
-            result = self._execute(conn, request)
+            result = self._execute(conn, request, peer_credentials)
             send_frame(
                 peer,
                 {"request_id": request_id, "ok": True, "result": encode_value(result)},
@@ -765,32 +1132,45 @@ class KanbanWriterService:
         listener: socket.socket | None = None
         conn: sqlite3.Connection | None = None
         socket_path = writer_socket_path(self.db_path)
+        owned_artifacts: dict[Path, tuple[int, int]] = {}
         try:
             try:
                 fcntl.flock(owner_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
                 raise WriterUnavailableError("another writer owns this board") from exc
 
-            with writer_owner(self.db_path):
+            self._owner_handle = owner_handle
+            self._owner_lock_acquired = True
+            if socket_path.parent != self.db_path.parent:
+                _ensure_private_runtime_dir(socket_path.parent)
+            with _service_writer_owner(self, owner_handle):
                 active_conn = kb.connect(self.db_path)
                 conn = active_conn
                 token = secrets.token_urlsafe(48)
-                _atomic_private_text(writer_token_path(self.db_path), token + "\n")
+                token_path = writer_token_path(self.db_path)
+                _validate_replaceable_private_artifact(token_path, label="token")
+                _atomic_private_text(token_path, token + "\n")
+                owned_artifacts[token_path] = _artifact_identity(token_path)
 
                 try:
                     existing = socket_path.lstat()
                 except FileNotFoundError:
                     existing = None
                 if existing is not None:
-                    if not stat.S_ISSOCK(existing.st_mode):
+                    if (
+                        not stat.S_ISSOCK(existing.st_mode)
+                        or existing.st_uid != os.getuid()
+                        or stat.S_IMODE(existing.st_mode) != 0o600
+                    ):
                         raise WriterUnavailableError(
-                            f"refusing to unlink non-socket writer endpoint {socket_path}"
+                            f"refusing to unlink unsafe writer endpoint {socket_path}"
                         )
                     socket_path.unlink()
 
                 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 listener.bind(str(socket_path))
                 os.chmod(socket_path, 0o600)
+                owned_artifacts[socket_path] = _artifact_identity(socket_path)
                 listener.listen(64)
                 listener.settimeout(0.2)
 
@@ -806,7 +1186,10 @@ class KanbanWriterService:
                     "socket_path": str(socket_path),
                     "token_path": str(writer_token_path(self.db_path)),
                 }
-                _atomic_private_text(writer_ready_path(self.db_path), _dumps(ready) + "\n")
+                ready_path = writer_ready_path(self.db_path)
+                _validate_replaceable_private_artifact(ready_path, label="readiness")
+                _atomic_private_text(ready_path, _dumps(ready) + "\n")
+                owned_artifacts[ready_path] = _artifact_identity(ready_path)
 
                 while not self._stopping.is_set():
                     try:
@@ -822,13 +1205,12 @@ class KanbanWriterService:
                 conn.close()
             if listener is not None:
                 listener.close()
-            for artifact in (
-                writer_ready_path(self.db_path),
-                socket_path,
-                writer_token_path(self.db_path),
-            ):
-                with contextlib.suppress(FileNotFoundError):
-                    artifact.unlink()
+            for artifact, identity in reversed(tuple(owned_artifacts.items())):
+                with contextlib.suppress(FileNotFoundError, OSError):
+                    _unlink_owned_artifact(artifact, identity)
+            self._owner_lock_acquired = False
+            self._owner_handle = None
+            self._owner_lease = None
             owner_handle.close()
 
 
@@ -843,7 +1225,7 @@ class KanbanWriterClient:
         actor_profile: str = "default",
         source: str = "client",
         authentication_token: str | None = None,
-        timeout_seconds: float = 2.0,
+        timeout_seconds: float = CLIENT_RPC_TIMEOUT_SECONDS,
     ):
         self.db_path = _resolved(db_path)
         self.board = board
@@ -853,6 +1235,7 @@ class KanbanWriterClient:
         self.timeout_seconds = max(0.05, float(timeout_seconds))
 
     def _read_ready(self) -> tuple[dict[str, Any], str]:
+        _validate_requirement(self.db_path)
         raw = _read_private_text(writer_ready_path(self.db_path), label="writer readiness")
         value = _loads(raw)
         if not isinstance(value, dict) or set(value) != READY_FIELDS:

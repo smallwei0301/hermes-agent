@@ -398,6 +398,7 @@ class TestWorkerSpawnEnv:
             return FakeProc()
 
         monkeypatch.setattr(subprocess, "Popen", fake_popen)
+        monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
         kb.create_board("spawntest")
 
         task = kb.Task(
@@ -440,6 +441,7 @@ class TestWorkerSpawnEnv:
             return FakeProc()
 
         monkeypatch.setattr(subprocess, "Popen", fake_popen)
+        monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
         task = kb.Task(
             id="t_def",
             title="",

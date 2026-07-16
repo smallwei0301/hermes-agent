@@ -14,6 +14,7 @@ import asyncio
 import logging
 import os
 import sqlite3
+import stat
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -75,22 +76,79 @@ def _acquire_singleton_lock(lock_path) -> "tuple[Optional[object], str]":
     for the process lifetime and **must** release it via
     :func:`_release_singleton_lock` when done. ``(None, "contended")`` when
     another process holds the lock (caller must NOT dispatch). ``(None,
-    "unavailable")`` when locking cannot be performed (non-POSIX filesystem
-    without flock, or the status.py helpers are unimportable) — caller falls
-    back to config-only control.
+    "unavailable")`` when locking cannot be performed or the artifact is
+    unsafe; callers must fail closed and must NOT dispatch.
     """
     try:
         from gateway.status import _try_acquire_file_lock  # deferred; same package
     except ImportError:
         return None, "unavailable"
+    path = Path(lock_path)
+    getuid = getattr(os, "getuid", None)
+    if not callable(getuid):
+        return None, "unavailable"
+    descriptor = None
     try:
-        Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
-        handle = open(str(lock_path), "a+", encoding="utf-8")
-    except OSError:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            before = path.lstat()
+        except FileNotFoundError:
+            before = None
+        if before is not None and (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != getuid()
+            or stat.S_IMODE(before.st_mode) != 0o600
+        ):
+            return None, "unavailable"
+        flags = os.O_RDWR | os.O_CREAT
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(path, flags, 0o600)
+        os.set_inheritable(descriptor, False)
+        metadata = os.fstat(descriptor)
+        after = path.lstat()
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+            or (after.st_dev, after.st_ino)
+            != (metadata.st_dev, metadata.st_ino)
+            or (
+                before is not None
+                and (metadata.st_dev, metadata.st_ino)
+                != (before.st_dev, before.st_ino)
+            )
+        ):
+            os.close(descriptor)
+            descriptor = None
+            return None, "unavailable"
+        handle = os.fdopen(descriptor, "a+", encoding="utf-8")
+        descriptor = None
+    except (OSError, AttributeError):
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
         return None, "unavailable"
     if not _try_acquire_file_lock(handle):
         handle.close()
         return None, "contended"
+    try:
+        locked_path = path.lstat()
+        locked_metadata = os.fstat(handle.fileno())
+    except OSError:
+        _release_singleton_lock(handle)
+        return None, "unavailable"
+    if (
+        not stat.S_ISREG(locked_path.st_mode)
+        or locked_path.st_uid != getuid()
+        or stat.S_IMODE(locked_path.st_mode) != 0o600
+        or (locked_path.st_dev, locked_path.st_ino)
+        != (locked_metadata.st_dev, locked_metadata.st_ino)
+    ):
+        _release_singleton_lock(handle)
+        return None, "unavailable"
     return handle, "held"
 
 
@@ -811,9 +869,57 @@ class GatewayKanbanWatchersMixin:
             self._kanban_dispatcher_lock_handle = _lock_handle  # hold for process lifetime
             logger.info("kanban dispatcher: holding singleton dispatcher lock (%s)", _lock_path)
         else:
-            logger.warning(
-                "kanban dispatcher: advisory lock unavailable at %s; proceeding "
-                "on config control alone.", _lock_path,
+            logger.error(
+                "kanban dispatcher: singleton lock unavailable at %s; "
+                "dispatcher disabled fail-closed.",
+                _lock_path,
+            )
+            return
+
+        captured_lock_handle = _lock_handle
+        lock_released = False
+
+        def _release_dispatcher_lock() -> None:
+            nonlocal lock_released
+            if lock_released:
+                return
+            lock_released = True
+            if self._kanban_dispatcher_lock_handle is captured_lock_handle:
+                self._kanban_dispatcher_lock_handle = None
+            _release_singleton_lock(captured_lock_handle)
+
+        async def _run_locked_thread(function, *args):
+            """Delay task cancellation until the in-flight dispatcher call exits."""
+            thread_task = asyncio.create_task(asyncio.to_thread(function, *args))
+            cancellation_requested = False
+            while not thread_task.done():
+                try:
+                    result = await asyncio.shield(thread_task)
+                except asyncio.CancelledError:
+                    cancellation_requested = True
+                    continue
+                except Exception:
+                    if cancellation_requested:
+                        raise asyncio.CancelledError
+                    raise
+                else:
+                    if cancellation_requested:
+                        raise asyncio.CancelledError
+                    return result
+            try:
+                result = thread_task.result()
+            except Exception:
+                if cancellation_requested:
+                    raise asyncio.CancelledError
+                raise
+            if cancellation_requested:
+                raise asyncio.CancelledError
+            return result
+
+        dispatcher_task = asyncio.current_task()
+        if dispatcher_task is not None:
+            dispatcher_task.add_done_callback(
+                lambda _finished: _release_dispatcher_lock()
             )
 
         try:
@@ -1215,7 +1321,7 @@ class GatewayKanbanWatchersMixin:
             try:
                 # Reap zombie children before per-board work so a board DB
                 # failure cannot block cleanup of unrelated workers.
-                pids = await asyncio.to_thread(_kb.reap_worker_zombies)
+                pids = await _run_locked_thread(_kb.reap_worker_zombies)
                 if pids:
                     logger.info(
                         "kanban dispatcher: reaped %d zombie worker(s), pids=%s",
@@ -1231,8 +1337,8 @@ class GatewayKanbanWatchersMixin:
                 # takes effect on the next tick, not on gateway restart (#49638).
                 _ad_enabled, _ad_per_tick = _read_auto_decompose_settings()
                 if _ad_enabled:
-                    await asyncio.to_thread(_auto_decompose_tick, _ad_per_tick)
-                results = await asyncio.to_thread(_tick_once)
+                    await _run_locked_thread(_auto_decompose_tick, _ad_per_tick)
+                results = await _run_locked_thread(_tick_once)
                 any_spawned = False
                 for slug, res in (results or []):
                     if res is not None and getattr(res, "spawned", None):
@@ -1251,7 +1357,7 @@ class GatewayKanbanWatchersMixin:
                             len(res.auto_blocked) if hasattr(res.auto_blocked, "__len__") else 0,
                         )
                 # Health telemetry (aggregate across boards)
-                ready_pending = await asyncio.to_thread(_ready_nonempty)
+                ready_pending = await _run_locked_thread(_ready_nonempty)
                 if ready_pending and not any_spawned:
                     bad_ticks += 1
                 else:
@@ -1269,8 +1375,7 @@ class GatewayKanbanWatchersMixin:
                         last_warn_at = now
             except asyncio.CancelledError:
                 logger.debug("kanban dispatcher: cancelled")
-                _release_singleton_lock(self._kanban_dispatcher_lock_handle)
-                self._kanban_dispatcher_lock_handle = None
+                _release_dispatcher_lock()
                 raise
             except Exception:
                 logger.exception("kanban dispatcher: unexpected watcher error")
@@ -1282,5 +1387,4 @@ class GatewayKanbanWatchersMixin:
                 await asyncio.sleep(min(1.0, interval - slept))
                 slept += 1.0
 
-        _release_singleton_lock(self._kanban_dispatcher_lock_handle)
-        self._kanban_dispatcher_lock_handle = None
+        _release_dispatcher_lock()

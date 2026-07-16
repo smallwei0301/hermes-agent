@@ -2251,9 +2251,10 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             "      dispatch_interval_seconds: 60\n"
             "      failure_limit: 2              # consecutive non-success attempts before auto-block\n"
             "\n"
-            "Running both the gateway AND this standalone daemon will\n"
-            "race for claims. If you truly need the old standalone\n"
-            "daemon (no gateway available), rerun with --force.",
+            "The standalone daemon and embedded gateway dispatcher are\n"
+            "mutually exclusive through a machine-global singleton lock.\n"
+            "If you truly need the old standalone daemon (no gateway\n"
+            "available), rerun with --force.",
             file=sys.stderr,
         )
         return 2
@@ -2262,24 +2263,45 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     # Make sure the DB exists before printing "started" so the user sees the
     # correct DB path and any init error surfaces immediately.
     kb.init_db()
+    import importlib
 
-    pidfile = getattr(args, "pidfile", None)
-    if pidfile:
-        try:
-            Path(pidfile).parent.mkdir(parents=True, exist_ok=True)
-            Path(pidfile).write_text(str(os.getpid()), encoding="utf-8")
-        except OSError as exc:
-            print(f"warning: could not write pidfile {pidfile}: {exc}", file=sys.stderr)
+    lock_helpers = importlib.import_module("gateway.kanban_watchers")
+    _acquire_singleton_lock = lock_helpers._acquire_singleton_lock
+    _release_singleton_lock = lock_helpers._release_singleton_lock
 
-    verbose = bool(getattr(args, "verbose", False))
-    print(
-        f"Kanban dispatcher running STANDALONE via --force "
-        f"(interval={args.interval}s, pid={os.getpid()}). "
-        f"Ctrl-C to stop. NOTE: if a gateway is also running with "
-        f"dispatch_in_gateway=true (default), you have two dispatchers "
-        f"racing for claims.",
-        file=sys.stderr,
+    dispatcher_lock_path = kb.kanban_home() / "kanban" / ".dispatcher.lock"
+    dispatcher_lock_handle, dispatcher_lock_state = _acquire_singleton_lock(
+        dispatcher_lock_path
     )
+    if dispatcher_lock_state != "held" or dispatcher_lock_handle is None:
+        print(
+            "hermes kanban daemon --force: dispatcher singleton lock "
+            f"{dispatcher_lock_state} at {dispatcher_lock_path}; refusing to start.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        pidfile = getattr(args, "pidfile", None)
+        if pidfile:
+            try:
+                Path(pidfile).parent.mkdir(parents=True, exist_ok=True)
+                Path(pidfile).write_text(str(os.getpid()), encoding="utf-8")
+            except OSError as exc:
+                print(f"warning: could not write pidfile {pidfile}: {exc}", file=sys.stderr)
+
+        verbose = bool(getattr(args, "verbose", False))
+        print(
+            f"Kanban dispatcher running STANDALONE via --force "
+            f"(interval={args.interval}s, pid={os.getpid()}). "
+            f"Ctrl-C to stop. Holding machine-global dispatcher lock "
+            f"{dispatcher_lock_path}; an embedded gateway dispatcher cannot "
+            f"run concurrently.",
+            file=sys.stderr,
+        )
+    except BaseException:
+        _release_singleton_lock(dispatcher_lock_handle)
+        raise
 
     # Health telemetry: warn when every tick finds ready work but fails to
     # spawn any worker. Catches broken profiles, PATH drift, missing venv,
@@ -2353,6 +2375,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             on_tick=_on_tick,
         )
     finally:
+        _release_singleton_lock(dispatcher_lock_handle)
         if pidfile:
             try:
                 Path(pidfile).unlink()

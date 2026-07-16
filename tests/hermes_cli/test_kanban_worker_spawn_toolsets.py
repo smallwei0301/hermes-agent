@@ -75,6 +75,7 @@ agent:
         return FakeProc()
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -116,6 +117,7 @@ def test_default_spawn_never_boots_the_tui(monkeypatch, tmp_path):
         return FakeProc()
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -151,6 +153,7 @@ def test_default_spawn_model_override_survives_real_cli_parse(monkeypatch, tmp_p
         return FakeProc()
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()

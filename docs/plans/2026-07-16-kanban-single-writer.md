@@ -92,19 +92,31 @@
 
 ### Task 6: Approval-scoped live cutover excluding Canary restart
 
-**Objective:** Activate the reviewed code and writer while preserving Canary runtime.
+**Objective:** Activate the reviewed code and writer while preserving Canary runtime. This task is a runbook only until the user grants a separate live-change approval.
 
-**Files:**
-- Modify with backup: `/root/.hermes/supervisor/hermes-gateways.supervisord.conf`
-- Activate: `/root/.hermes/kanban/boards/tour-platform/kanban.db.writer-required`
+**Live artifacts:**
+- Backup before touching: live checkout SHA + dirty diff, `/root/.hermes/supervisor/hermes-gateways.supervisord.conf`, and the complete `kanban.db`/`-wal`/`-shm` family.
+- Permanent activation marker: `/root/.hermes/kanban/boards/tour-platform/kanban.db.writer.required`.
+- Machine-global dispatcher role lock: `/root/.hermes/kanban/.dispatcher.lock` (regular file, current UID, mode `0600`).
+- Legacy direct-writer fence and rollback staging paths must be recorded with device/inode identities before replacement.
 
-**Steps:**
-1. Preserve live dirty diff, exact checkout SHA, supervisor config, and complete DB family; verify lockkeeper and no running tasks.
-2. Apply only reviewed single-writer commits to live checkout without overwriting existing OAuth dirty changes.
-3. Add one supervisor program for the Tour Platform writer; parser-check without starting a second supervisord.
-4. Stop only Ava, Anna, Una, Fiora, Pandora, Rita; never stop/restart Canary.
-5. With six mutating gateways stopped and lockkeeper still holding the exact old inode, capture its identity, hard-link it to rollback staging, prepare a private tombstone directory and staged symlink, atomically replace the legacy lock pathname with that symlink, and only then scan `/proc/*/fd`; abort and atomically restore the same inode/path if any process other than the expected lockkeeper has it open. While still fenced, publish the permanent requirement and start the writer on its separate owner lock; the writer cannot publish readiness without the completed tombstone transition. On any later activation failure, restore the staged hard link before releasing the fence. Release lockkeeper only after readiness and old-runtime denial are verified.
-6. Restart the six approved gateways sequentially; verify fresh PIDs and post-cutoff logs. Canary PID must remain unchanged and its old direct-write path must be blocked by the legacy lock-path tombstone.
-7. Run live seven-client process fan-out through RPC, exact persistence checks, cleanup, full integrity/FK, and real Kanban lifecycle E2E.
-8. Run timed soak; require no corrupt snapshot, no lost commit, one writer PID, and Canary unchanged.
-9. If any gate fails, stop mutations, preserve evidence, and roll back to the latest healthy snapshot/config/commit.
+**Preflight gates (any failure aborts without cutover):**
+1. Require a reviewed commit, clean focused/static gates, completed process acceptance, resource limits, and explicit live approval. Do not treat a partial/timeout run as PASS.
+2. Record live process tree, each Gateway PID, Writer/dispatcher state, current `.dispatcher.lock` FLOCK owner, open DB/lock FDs, checkout SHA/diff, supervisor PID/config, and DB-family checksums. Never start a second supervisord.
+3. Require no running/claimed Tour Platform attempts and reconcile every acknowledged task/run/event/request ID before and after the snapshot.
+4. If Canary owns `.dispatcher.lock`, holds an unexpected legacy lock FD, or must load new Python for the chosen dispatch topology, abort: Canary may not be restarted in this approval scope. Do not replace a live lock inode underneath Canary.
+5. Stop only the six separately approved non-Canary Gateways (Ava, Anna, Una, Fiora, Pandora, Rita), one at a time. Verify their old PIDs and child workers are gone. Canary PID must remain unchanged.
+
+**Activation sequence:**
+6. Apply only the reviewed commits to the live checkout without overwriting unrelated dirty/OAuth changes. Update the existing supervisor config with one bounded Tour Platform Writer program and parser-check it; do not launch another Supervisor.
+7. While the expected lockkeeper still holds the exact legacy inode, hard-link that inode to rollback staging, create the private tombstone directory and staged symlink, then atomically replace the legacy lock pathname. Scan `/proc/*/fd` only after replacement. If any unexpected holder exists, atomically restore the staged hard link to the original pathname before releasing the fence and abort.
+8. Publish `kanban.db.writer.required` only after the tombstone transition and artifact identities are verified. This is the activation point of no return to direct multi-writer mode: after publishing it, rollback must remain single-writer or fail closed; never silently remove the requirement and resume direct writes.
+9. Start the one Writer through the existing Supervisor. Require valid private token/ready/socket artifacts, one owner-lock holder, expected generation/token/DB identity, read query-only enforcement, old-runtime direct-write denial, and a successful authenticated business mutation in an isolated acceptance record. Release the old lockkeeper only after these checks.
+10. Start exactly one approved dispatcher role holder. Require `.dispatcher.lock` to be a safe artifact and `/proc/locks` plus `/proc/<peer-pid>/fd` to identify that peer as the unique FLOCK WRITE owner. Verify an ordinary same-UID process can call business RPC but cannot call or replay maintenance RPC.
+11. Restart the six approved Gateways sequentially. For each, require a fresh PID, post-cutoff logs, query-only reads, authenticated RPC mutation, exact task/run/event/request-ledger persistence, and no direct-write fallback before starting the next. Canary stays on its old process and must be treated as read-only/fail-closed for Kanban mutation until a later separately approved restart.
+12. Run the seven-profile-like process acceptance using new-code clients without claiming that the unchanged Canary process loaded new code. Verify one Writer PID, exact acknowledged IDs after stop/reopen, integrity `ok`, FK errors `0`, bounded RSS/CPU/WAL, and no duplicate dispatcher.
+
+**Rollback / incident response:**
+13. Before step 8, rollback is reversible: stop staged components, restore the exact hard-linked legacy inode/path, verify device/inode identity, restore config/checkout, and leave the production DB family untouched.
+14. At or after step 8, never return to direct multi-writer. Stop mutations and the six restarted Gateways, preserve socket/token/ready/lock/DB/WAL evidence, keep the requirement and tombstone in place, and either restart the last reviewed healthy Writer or restore the complete DB family offline to a new verified single-writer generation. Canary remains running but Kanban mutations remain fail closed.
+15. A process exit is not success. Close the incident only after exact acknowledged-ID reconciliation, reopen durability, integrity/FK checks, one Writer PID, one dispatcher lock owner, expected Gateway PIDs, and Canary PID unchanged.

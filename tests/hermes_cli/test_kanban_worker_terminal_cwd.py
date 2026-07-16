@@ -52,6 +52,7 @@ def _capture_spawn_env(kb, monkeypatch, workspace: str) -> dict:
         return FakeProc()
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
     kb._default_spawn(_make_task(kb), workspace)
     return captured
 

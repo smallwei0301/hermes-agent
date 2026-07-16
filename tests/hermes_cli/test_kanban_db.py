@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -1111,6 +1112,555 @@ def test_max_runtime_uses_current_run_start_after_retry(kanban_home, monkeypatch
         assert kb.get_task(conn, t).status == "running"
 
 
+def test_spawn_identity_capture_requires_linux_starttime(monkeypatch):
+    class FakeProcess:
+        pid = 12345
+
+        def __init__(self):
+            self.terminated = False
+            self.returncode = None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout):
+            self.returncode = -15
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    process = FakeProcess()
+    monkeypatch.setattr(kb.sys, "platform", "linux")
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: None)
+
+    with pytest.raises(RuntimeError, match="identity unavailable; child stopped"):
+        kb._capture_spawned_worker_identity(process)
+
+    assert process.terminated is True
+    assert process.poll() == -15
+
+
+def test_spawn_identity_capture_reports_unidentified_survivor(monkeypatch):
+    class FakeProcess:
+        pid = 12345
+
+        def terminate(self):
+            raise subprocess.TimeoutExpired("terminate", 2)
+
+        def wait(self, timeout):
+            raise subprocess.TimeoutExpired("wait", timeout)
+
+        def kill(self):
+            raise PermissionError("cannot kill")
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(kb.sys, "platform", "linux")
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: None)
+
+    with pytest.raises(kb._UnidentifiedWorkerSurvivedError) as raised:
+        kb._capture_spawned_worker_identity(FakeProcess())
+
+    assert raised.value.pid == 12345
+
+
+def test_dispatch_preserves_claim_when_unidentified_spawn_survives(
+    kanban_home,
+    all_assignees_spawnable,
+):
+    def unidentified_survivor(_task, _workspace):
+        raise kb._UnidentifiedWorkerSurvivedError(12345, "still alive")
+
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="unidentified child", assignee="alice")
+        result = kb.dispatch_once(
+            conn,
+            spawn_fn=unidentified_survivor,
+            max_spawn=1,
+        )
+        task = kb.get_task(conn, task_id)
+        event = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id=? "
+            "ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+
+    assert result.spawned == []
+    assert task.status == "running"
+    assert task.claim_lock is not None
+    assert task.claim_expires is not None
+    assert task.worker_pid == 12345
+    assert task.worker_pid_starttime is None
+    assert event["kind"] == "reclaim_deferred"
+    import json
+
+    payload = json.loads(event["payload"])
+    assert payload["worker_pid"] == 12345
+    assert payload["identity_unavailable"] is True
+    assert payload["terminated"] is False
+    assert not kb._dispatch_quarantine_active(kb.kanban_db_path())
+
+
+def test_spawn_callback_typeerror_is_not_retried(
+    kanban_home,
+    all_assignees_spawnable,
+):
+    calls = []
+
+    def spawned_then_typeerror(task, _workspace):
+        calls.append(task.id)
+        raise TypeError("raised by callback after spawn")
+
+    with kb.connect() as conn:
+        kb.create_task(conn, title="single invocation", assignee="alice")
+        with pytest.raises(kb.DispatchQuarantinedError):
+            kb.dispatch_once(conn, spawn_fn=spawned_then_typeerror, max_spawn=1)
+
+    assert len(calls) == 1
+
+
+def test_review_spawn_callback_valueerror_is_not_retried(
+    kanban_home,
+    all_assignees_spawnable,
+):
+    calls = []
+
+    def spawned_then_valueerror(task, _workspace, board=None):
+        calls.append((task.id, board))
+        raise ValueError("raised by callback after spawn")
+
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="review once", assignee="alice")
+        _set_task_status(conn, task_id, "review")
+        with pytest.raises(kb.DispatchQuarantinedError):
+            kb.dispatch_once(conn, spawn_fn=spawned_then_valueerror, max_spawn=1)
+
+    assert calls == [(task_id, None)]
+
+
+def test_default_spawn_receives_explicit_connected_db_identity(
+    kanban_home,
+    tmp_path,
+    all_assignees_spawnable,
+    monkeypatch,
+):
+    explicit_db = tmp_path / "explicit" / "other-kanban.db"
+    explicit_db.parent.mkdir()
+    kb.init_db(db_path=explicit_db)
+    captured = {}
+
+    class FakeProcess:
+        pid = 54321
+
+    def fake_popen(_cmd, *args, **kwargs):
+        captured["env"] = kwargs["env"]
+        return FakeProcess()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
+
+    with kb.connect(db_path=explicit_db) as conn:
+        kb.create_task(conn, title="explicit db worker", assignee="alice")
+        result = kb.dispatch_once(conn, max_spawn=1)
+
+    assert len(result.spawned) == 1
+    assert captured["env"]["HERMES_KANBAN_DB"] == str(explicit_db.resolve())
+    assert captured["env"]["HERMES_KANBAN_DB"] != str(kb.kanban_db_path())
+
+
+def test_dispatch_arms_quarantine_before_spawn_callback(
+    kanban_home,
+    all_assignees_spawnable,
+    monkeypatch,
+):
+    observed = []
+
+    def spawn_after_observing_intent(_task, _workspace):
+        db_path = kb.kanban_db_path().resolve()
+        observed.append(kb._dispatch_quarantine_path(db_path).is_file())
+        return 56789
+
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
+    with kb.connect() as conn:
+        kb.create_task(conn, title="pre-spawn intent", assignee="alice")
+        result = kb.dispatch_once(conn, spawn_fn=spawn_after_observing_intent, max_spawn=1)
+
+    assert observed == [True]
+    assert len(result.spawned) == 1
+    assert not kb._dispatch_quarantine_path(kb.kanban_db_path().resolve()).exists()
+
+
+def test_unidentified_survivor_defer_cas_miss_stops_same_tick(
+    kanban_home,
+    all_assignees_spawnable,
+    monkeypatch,
+):
+    calls = []
+
+    def unidentified_survivor(task, _workspace):
+        calls.append(task.id)
+        raise kb._UnidentifiedWorkerSurvivedError(67890, "still alive")
+
+    monkeypatch.setattr(
+        kb,
+        "_defer_stale_claim_mutation",
+        lambda *_args, **_kwargs: False,
+    )
+    with kb.connect() as conn:
+        kb.create_task(conn, title="first", assignee="alice")
+        kb.create_task(conn, title="second", assignee="alice")
+        with pytest.raises(kb.DispatchQuarantinedError, match="defer CAS miss"):
+            kb.dispatch_once(conn, spawn_fn=unidentified_survivor, max_spawn=2)
+
+    assert len(calls) == 1
+    assert kb._dispatch_quarantine_path(kb.kanban_db_path().resolve()).is_file()
+
+
+def test_unknown_spawn_exception_keeps_quarantine(
+    kanban_home,
+    all_assignees_spawnable,
+):
+    def unknown_failure(_task, _workspace):
+        raise RuntimeError("callback outcome unknown")
+
+    with kb.connect() as conn:
+        kb.create_task(conn, title="unknown callback", assignee="alice")
+        with pytest.raises(kb.DispatchQuarantinedError, match="outcome unknown"):
+            kb.dispatch_once(conn, spawn_fn=unknown_failure, max_spawn=1)
+
+    assert kb._dispatch_quarantine_path(kb.kanban_db_path().resolve()).is_file()
+
+
+def test_confirmed_no_live_child_failure_clears_quarantine(
+    kanban_home,
+    all_assignees_spawnable,
+):
+    def safe_failure(_task, _workspace):
+        raise kb._SpawnFailedWithoutLiveChildError("no child was created")
+
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="safe failure", assignee="alice")
+        kb.dispatch_once(conn, spawn_fn=safe_failure, max_spawn=1)
+        task = kb.get_task(conn, task_id)
+
+    assert task.status == "ready"
+    assert task.consecutive_failures == 1
+    assert not kb._dispatch_quarantine_path(kb.kanban_db_path().resolve()).exists()
+
+
+def test_dispatch_quarantine_uses_connected_db_canonical_identity(
+    kanban_home,
+    all_assignees_spawnable,
+    monkeypatch,
+):
+    target = kb.kanban_db_path().resolve()
+    alias = target.with_name("kanban-alias.db")
+    alias.symlink_to(target)
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(alias))
+    monkeypatch.setattr(kb, "_set_worker_pid", lambda *_args, **_kwargs: False)
+
+    def unidentified_survivor(_task, _workspace):
+        raise kb._UnidentifiedWorkerSurvivedError(78901, "still alive")
+
+    with kb.connect(db_path=alias) as conn:
+        kb.create_task(conn, title="symlink identity", assignee="alice")
+        with pytest.raises(kb.DispatchQuarantinedError):
+            kb.dispatch_once(conn, spawn_fn=unidentified_survivor, max_spawn=1)
+        canonical_marker = kb._dispatch_quarantine_path(target)
+        alias_marker = kb._dispatch_quarantine_path(alias)
+        assert canonical_marker.is_file()
+        assert not alias_marker.exists()
+        with pytest.raises(kb.DispatchQuarantinedError):
+            kb.dispatch_once(conn, spawn_fn=lambda *_args: 99999, max_spawn=1)
+
+
+def test_unidentified_survivor_pid_cas_miss_quarantines_future_dispatch(
+    kanban_home,
+    all_assignees_spawnable,
+    monkeypatch,
+):
+    def unidentified_survivor(_task, _workspace):
+        raise kb._UnidentifiedWorkerSurvivedError(34567, "still alive")
+
+    monkeypatch.setattr(kb, "_set_worker_pid", lambda *_args, **_kwargs: False)
+    with kb.connect() as conn:
+        kb.create_task(conn, title="cas miss survivor", assignee="alice")
+        with pytest.raises(kb.DispatchQuarantinedError, match="PID CAS miss"):
+            kb.dispatch_once(conn, spawn_fn=unidentified_survivor, max_spawn=1)
+        quarantine = kb._dispatch_quarantine_path(kb.kanban_db_path())
+        assert quarantine.is_file()
+        assert stat.S_IMODE(quarantine.stat().st_mode) == 0o600
+        with pytest.raises(kb.DispatchQuarantinedError):
+            kb.dispatch_once(conn, spawn_fn=lambda *_args: 99999, max_spawn=1)
+
+
+def test_unidentified_survivor_pid_rpc_error_quarantines_future_dispatch(
+    kanban_home,
+    all_assignees_spawnable,
+    monkeypatch,
+):
+    def unidentified_survivor(_task, _workspace):
+        raise kb._UnidentifiedWorkerSurvivedError(45678, "still alive")
+
+    def mutation_failed(*_args, **_kwargs):
+        raise RuntimeError("writer unavailable")
+
+    monkeypatch.setattr(kb, "_set_worker_pid", mutation_failed)
+    with kb.connect() as conn:
+        kb.create_task(conn, title="rpc failure survivor", assignee="alice")
+        with pytest.raises(RuntimeError, match="writer unavailable"):
+            kb.dispatch_once(conn, spawn_fn=unidentified_survivor, max_spawn=1)
+        assert kb._dispatch_quarantine_path(kb.kanban_db_path()).is_file()
+        with pytest.raises(kb.DispatchQuarantinedError):
+            kb.dispatch_once(conn, spawn_fn=lambda *_args: 99999, max_spawn=1)
+
+
+def test_unsafe_dispatch_quarantine_artifact_fails_closed(
+    kanban_home,
+    all_assignees_spawnable,
+):
+    db_path = kb.kanban_db_path()
+    target = db_path.with_name("quarantine-target")
+    target.write_text("unsafe", encoding="utf-8")
+    quarantine = kb._dispatch_quarantine_path(db_path)
+    quarantine.symlink_to(target)
+
+    with kb.connect() as conn:
+        kb.create_task(conn, title="must not spawn", assignee="alice")
+        with pytest.raises(kb.DispatchQuarantinedError, match="unsafe"):
+            kb.dispatch_once(conn, spawn_fn=lambda *_args: 99999, max_spawn=1)
+
+
+def test_unidentified_spawn_survivor_remains_claimed_after_defer_expiry(
+    kanban_home,
+    all_assignees_spawnable,
+):
+    def unidentified_survivor(_task, _workspace):
+        raise kb._UnidentifiedWorkerSurvivedError(12345, "still alive")
+
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="persistent survivor", assignee="alice")
+        kb.dispatch_once(conn, spawn_fn=unidentified_survivor, max_spawn=1)
+        original = kb.get_task(conn, task_id)
+        conn.execute("UPDATE tasks SET claim_expires=1 WHERE id=?", (task_id,))
+        conn.execute(
+            "UPDATE task_runs SET claim_expires=1 WHERE id=?",
+            (original.current_run_id,),
+        )
+        conn.commit()
+
+        reclaimed = kb.release_stale_claims(conn)
+        after = kb.get_task(conn, task_id)
+
+    assert reclaimed == 0
+    assert after.status == "running"
+    assert after.claim_lock == original.claim_lock
+    assert after.worker_pid == 12345
+    assert after.worker_pid_starttime is None
+    assert after.claim_expires is not None and after.claim_expires > 1
+
+
+def test_review_dispatch_preserves_claim_when_unidentified_spawn_survives(
+    kanban_home,
+    all_assignees_spawnable,
+):
+    def unidentified_survivor(_task, _workspace, board=None):
+        raise kb._UnidentifiedWorkerSurvivedError(23456, "review child alive")
+
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="review survivor", assignee="alice")
+        _set_task_status(conn, task_id, "review")
+        result = kb.dispatch_once(conn, spawn_fn=unidentified_survivor, max_spawn=1)
+        task = kb.get_task(conn, task_id)
+
+    assert result.spawned == []
+    assert task.status == "running"
+    assert task.claim_lock is not None
+    assert task.worker_pid == 23456
+    assert task.worker_pid_starttime is None
+
+
+def test_spawn_identity_capture_handles_nonstandard_kill_exception(monkeypatch):
+    class FakeProcess:
+        pid = 12345
+
+        def terminate(self):
+            return None
+
+        def wait(self, timeout):
+            raise subprocess.TimeoutExpired("wait", timeout)
+
+        def kill(self):
+            raise ValueError("instrumented kill failure")
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(kb.sys, "platform", "linux")
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: None)
+
+    with pytest.raises(kb._UnidentifiedWorkerSurvivedError):
+        kb._capture_spawned_worker_identity(FakeProcess())
+
+
+def test_spawn_identity_capture_treats_poll_exception_as_live(monkeypatch):
+    class FakeProcess:
+        pid = 12345
+
+        def terminate(self):
+            return None
+
+        def wait(self, timeout):
+            return 0
+
+        def poll(self):
+            raise ValueError("instrumented poll failure")
+
+    monkeypatch.setattr(kb.sys, "platform", "linux")
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: None)
+
+    with pytest.raises(kb._UnidentifiedWorkerSurvivedError):
+        kb._capture_spawned_worker_identity(FakeProcess())
+
+
+def test_spawn_identity_capture_returns_pid_and_starttime(monkeypatch):
+    process = type("Process", (), {"pid": 12345})()
+    monkeypatch.setattr(kb.sys, "platform", "linux")
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
+
+    identity = kb._capture_spawned_worker_identity(process)
+
+    assert identity.pid == 12345
+    assert identity.starttime == 987654
+
+
+def test_max_runtime_does_not_signal_reused_pid_identity(
+    kanban_home,
+    monkeypatch,
+):
+    signals = []
+    with kb.connect() as conn:
+        host = kb._claimer_id().split(":", 1)[0]
+        task_id = kb.create_task(
+            conn,
+            title="reused pid",
+            assignee="a",
+            max_runtime_seconds=1,
+        )
+        claimed = kb.claim_task(conn, task_id, claimer=f"{host}:runtime")
+        assert claimed is not None
+        assert kb._set_worker_pid(
+            conn,
+            task_id,
+            12345,
+            worker_starttime=111,
+            expected_run_id=claimed.current_run_id,
+            expected_claim_lock=claimed.claim_lock,
+        )
+        old_started = int(time.time()) - 10
+        conn.execute(
+            "UPDATE tasks SET started_at=? WHERE id=?",
+            (old_started, task_id),
+        )
+        conn.execute(
+            "UPDATE task_runs SET started_at=? WHERE id=?",
+            (old_started, claimed.current_run_id),
+        )
+        monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 222)
+
+        timed_out = kb.enforce_max_runtime(
+            conn,
+            signal_fn=lambda pid, sig: signals.append((pid, sig)),
+        )
+
+        assert signals == []
+        assert timed_out == [task_id]
+        assert kb.get_task(conn, task_id).status == "ready"
+
+
+def test_crash_detection_treats_reused_pid_as_original_worker_gone(
+    kanban_home,
+    monkeypatch,
+):
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    with kb.connect() as conn:
+        host = kb._claimer_id().split(":", 1)[0]
+        task_id = kb.create_task(conn, title="reused crash pid", assignee="a")
+        claimed = kb.claim_task(conn, task_id, claimer=f"{host}:crash")
+        assert claimed is not None
+        assert kb._set_worker_pid(
+            conn,
+            task_id,
+            12345,
+            worker_starttime=111,
+            expected_run_id=claimed.current_run_id,
+            expected_claim_lock=claimed.claim_lock,
+        )
+        conn.execute(
+            "UPDATE tasks SET started_at=? WHERE id=?",
+            (int(time.time()) - 10, task_id),
+        )
+        monkeypatch.setattr(kb, "_pid_alive", lambda _pid: True)
+        monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 222)
+        monkeypatch.setattr(kb, "_classify_worker_exit", lambda _pid: ("unknown", None))
+
+        crashed = kb.detect_crashed_workers(conn)
+
+        assert crashed == [task_id]
+        task = kb.get_task(conn, task_id)
+        assert task.status == "ready"
+        assert task.worker_pid is None
+        assert task.worker_pid_starttime is None
+
+
+def test_terminal_transitions_clear_worker_process_identity(kanban_home):
+    with kb.connect() as conn:
+        host = kb._claimer_id().split(":", 1)[0]
+        transitions = (
+            ("complete", lambda task_id, run_id: kb.complete_task(
+                conn, task_id, expected_run_id=run_id
+            )),
+            ("block", lambda task_id, run_id: kb.block_task(
+                conn,
+                task_id,
+                reason="waiting",
+                expected_run_id=run_id,
+            )),
+            ("schedule", lambda task_id, run_id: kb.schedule_task(
+                conn,
+                task_id,
+                reason="later",
+                expected_run_id=run_id,
+            )),
+        )
+        for index, (name, transition) in enumerate(transitions, start=1):
+            task_id = kb.create_task(conn, title=name, assignee="a")
+            claimed = kb.claim_task(conn, task_id, claimer=f"{host}:{name}")
+            assert claimed is not None
+            assert kb._set_worker_pid(
+                conn,
+                task_id,
+                12000 + index,
+                worker_starttime=90000 + index,
+                expected_run_id=claimed.current_run_id,
+                expected_claim_lock=claimed.claim_lock,
+            )
+
+            assert transition(task_id, claimed.current_run_id)
+            task_row = conn.execute(
+                "SELECT worker_pid, worker_pid_starttime FROM tasks WHERE id=?",
+                (task_id,),
+            ).fetchone()
+            run_row = conn.execute(
+                "SELECT worker_pid, worker_pid_starttime FROM task_runs WHERE id=?",
+                (claimed.current_run_id,),
+            ).fetchone()
+            assert tuple(task_row) == (None, None)
+            assert tuple(run_row) == (None, None)
+
+
 def test_heartbeat_extends_claim(kanban_home):
     with kb.connect() as conn:
         t = kb.create_task(conn, title="x", assignee="a")
@@ -1224,6 +1774,7 @@ def test_recompute_ready_skips_tasks_at_failure_limit(kanban_home):
             outcome="timed_out", release_claim=True, end_run=True,
             failure_limit=2,
         )
+        kb.claim_task(conn, child)
         kb._record_task_failure(
             conn, child, error="budget exhausted 2",
             outcome="timed_out", release_claim=True, end_run=True,
@@ -1714,6 +2265,7 @@ def test_dispatch_promotes_ready_and_spawns(kanban_home, all_assignees_spawnable
 
     def fake_spawn(task, workspace):
         spawns.append((task.id, task.assignee, workspace))
+        return kb._SpawnedWorkerIdentity(42001, 987654)
 
     with kb.connect() as conn:
         p = kb.create_task(conn, title="p", assignee="alice")
@@ -1732,7 +2284,7 @@ def test_dispatch_promotes_ready_and_spawns(kanban_home, all_assignees_spawnable
 
 def test_dispatch_spawn_failure_releases_claim(kanban_home, all_assignees_spawnable):
     def boom(task, workspace):
-        raise RuntimeError("spawn failed")
+        raise kb._SpawnFailedWithoutLiveChildError("spawn failed")
 
     with kb.connect() as conn:
         t = kb.create_task(conn, title="boom", assignee="alice")
@@ -1740,6 +2292,54 @@ def test_dispatch_spawn_failure_releases_claim(kanban_home, all_assignees_spawna
         # Must return to ready so the next tick can retry.
         assert kb.get_task(conn, t).status == "ready"
         assert kb.get_task(conn, t).claim_lock is None
+
+
+def test_dispatch_records_spawned_process_starttime(
+    kanban_home,
+    all_assignees_spawnable,
+    monkeypatch,
+):
+    monkeypatch.setattr(kb, "_proc_starttime", lambda pid: 777 if pid == 12345 else None)
+
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="identity", assignee="alice")
+        result = kb.dispatch_once(
+            conn,
+            spawn_fn=lambda _task, _workspace: 12345,
+            max_spawn=1,
+        )
+        row = conn.execute(
+            "SELECT worker_pid, worker_pid_starttime FROM tasks WHERE id=?",
+            (task_id,),
+        ).fetchone()
+
+    assert result.spawned and result.spawned[0][0] == task_id
+    assert tuple(row) == (12345, 777)
+
+
+def test_dispatch_uses_identity_captured_by_default_spawn(
+    kanban_home,
+    all_assignees_spawnable,
+    monkeypatch,
+):
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: None)
+
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="captured identity", assignee="alice")
+        result = kb.dispatch_once(
+            conn,
+            spawn_fn=lambda _task, _workspace: kb._SpawnedWorkerIdentity(
+                12345, 987654
+            ),
+            max_spawn=1,
+        )
+        row = conn.execute(
+            "SELECT worker_pid, worker_pid_starttime FROM tasks WHERE id=?",
+            (task_id,),
+        ).fetchone()
+
+    assert result.spawned and result.spawned[0][0] == task_id
+    assert tuple(row) == (12345, 987654)
 
 
 def test_dispatch_max_spawn_counts_existing_running_tasks(
@@ -1778,6 +2378,7 @@ def test_dispatch_max_spawn_fills_remaining_capacity(
 
     def fake_spawn(task, workspace):
         spawns.append(task.id)
+        return kb._SpawnedWorkerIdentity(42002, 987654)
 
     with kb.connect() as conn:
         running = kb.create_task(conn, title="running", assignee="alice")
@@ -2065,6 +2666,7 @@ def test_dispatch_respawn_guard_allows_clean_task(
 
     def fake_spawn(task, workspace):
         spawned_ids.append(task.id)
+        return kb._SpawnedWorkerIdentity(42003, 987654)
 
     with kb.connect() as conn:
         t = kb.create_task(conn, title="clean-task", assignee="alice")
@@ -2257,7 +2859,7 @@ def test_dispatch_worktree_task_persists_materialized_workspace_and_branch(kanba
 
     def fake_spawn(task, workspace, board=None):
         spawns.append((task.id, workspace))
-        return None
+        return kb._SpawnedWorkerIdentity(43001, 987654)
 
     with kb.connect(board="worktree-board") as conn:
         tid = kb.create_task(
@@ -2296,7 +2898,7 @@ def test_dispatch_worktree_task_rerun_reuses_existing_linked_worktree_and_branch
 
     def fake_spawn(task, workspace, board=None):
         spawns.append((task.id, workspace))
-        return None
+        return kb._SpawnedWorkerIdentity(43001 + len(spawns), 987654)
 
     with kb.connect(board="worktree-rerun-board") as conn:
         tid = kb.create_task(
@@ -2314,7 +2916,8 @@ def test_dispatch_worktree_task_rerun_reuses_existing_linked_worktree_and_branch
         assert first_task.branch_name == f"wt/{tid}"
 
         conn.execute(
-            "UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?",
+            "UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL, "
+            "worker_pid=NULL, worker_pid_starttime=NULL WHERE id=?",
             (tid,),
         )
         conn.commit()
@@ -2947,6 +3550,7 @@ class TestSharedBoardPaths:
                 self.pid = 4242
 
         monkeypatch.setattr("subprocess.Popen", _FakePopen)
+        monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
 
         task = kb.Task(
             id="t_dispatch_env",
@@ -3658,6 +4262,7 @@ def test_dispatch_max_in_progress_spawns_up_to_cap(kanban_home, all_assignees_sp
 
     def fake_spawn(task, workspace):
         spawns.append(task.id)
+        return kb._SpawnedWorkerIdentity(44000 + len(spawns), 987654)
 
     with kb.connect() as conn:
         # One running task.
@@ -3678,6 +4283,7 @@ def test_dispatch_max_in_progress_none_is_unlimited(kanban_home, all_assignees_s
 
     def fake_spawn(task, workspace):
         spawns.append(task.id)
+        return kb._SpawnedWorkerIdentity(45000 + len(spawns), 987654)
 
     with kb.connect() as conn:
         for title in ["a", "b", "c", "d"]:

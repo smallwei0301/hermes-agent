@@ -566,3 +566,66 @@ def test_run_slash_board_override_does_not_change_boards_show_current(kanban_hom
     out = kc.run_slash("--board beta boards show")
 
     assert "Current board: alpha" in out
+
+
+def test_force_daemon_releases_dispatcher_lock_when_initialization_raises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gateway.kanban_watchers as watchers
+
+    handle = object()
+    released = []
+    monkeypatch.setattr(kb, "init_db", lambda: None)
+    monkeypatch.setattr(kb, "kanban_home", lambda: tmp_path)
+    monkeypatch.setattr(
+        watchers,
+        "_acquire_singleton_lock",
+        lambda _path: (handle, "held"),
+    )
+    monkeypatch.setattr(
+        watchers,
+        "_release_singleton_lock",
+        lambda item: released.append(item),
+    )
+    monkeypatch.setattr(
+        Path,
+        "write_text",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("pidfile setup failed")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="pidfile setup failed"):
+        kc._cmd_daemon(
+            argparse.Namespace(
+                force=True,
+                pidfile=str(tmp_path / "daemon.pid"),
+                verbose=False,
+                interval=5,
+                max=None,
+                failure_limit=2,
+            )
+        )
+
+    assert released == [handle]
+
+
+def test_force_daemon_refuses_contended_dispatcher_lock(
+    kanban_home: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from gateway.kanban_watchers import (
+        _acquire_singleton_lock,
+        _release_singleton_lock,
+    )
+
+    lock_path = kb.kanban_home() / "kanban" / ".dispatcher.lock"
+    handle, state = _acquire_singleton_lock(lock_path)
+    assert state == "held" and handle is not None
+    try:
+        result = kc._cmd_daemon(argparse.Namespace(force=True))
+    finally:
+        _release_singleton_lock(handle)
+    assert result == 2
+    assert "singleton lock contended" in capsys.readouterr().err

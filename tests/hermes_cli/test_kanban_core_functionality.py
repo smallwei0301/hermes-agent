@@ -93,6 +93,67 @@ def test_no_idempotency_key_never_collides(kanban_home):
 # Spawn-failure circuit breaker
 # ---------------------------------------------------------------------------
 
+
+def test_spawn_finalizers_ignore_stale_attempt_snapshot(tmp_path):
+    db_path = tmp_path / "kanban.db"
+    kb.init_db(db_path)
+    with kb.connect_closing(db_path) as conn:
+        task_id = kb.create_task(conn, title="spawn-cas", assignee="ava")
+        first = kb.claim_task(conn, task_id, claimer="attempt-a")
+        assert first is not None and first.current_run_id is not None
+        run_a = first.current_run_id
+        assert kb.complete_task(conn, task_id, expected_run_id=run_a)
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status='ready', completed_at=NULL, result=NULL "
+                "WHERE id=?",
+                (task_id,),
+            )
+        second = kb.claim_task(conn, task_id, claimer="attempt-b")
+        assert second is not None and second.current_run_id is not None
+        assert second.current_run_id != run_a
+        events_before = conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id=?", (task_id,)
+        ).fetchone()[0]
+
+        assert kb._set_worker_pid(
+            conn,
+            task_id,
+            45678,
+            expected_run_id=run_a,
+            expected_claim_lock="attempt-a",
+        ) is False
+        assert kb._record_spawn_failure(
+            conn,
+            task_id,
+            "late attempt-a failure",
+            expected_run_id=run_a,
+            expected_claim_lock="attempt-a",
+            failure_limit=3,
+        ) is None
+
+        row = conn.execute(
+            "SELECT status, current_run_id, claim_lock, worker_pid, "
+            "consecutive_failures FROM tasks WHERE id=?",
+            (task_id,),
+        ).fetchone()
+        assert tuple(row) == (
+            "running",
+            second.current_run_id,
+            "attempt-b",
+            None,
+            0,
+        )
+        run_b = conn.execute(
+            "SELECT status, outcome, ended_at, worker_pid FROM task_runs WHERE id=?",
+            (second.current_run_id,),
+        ).fetchone()
+        assert tuple(run_b) == ("running", None, None, None)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id=?", (task_id,)
+        ).fetchone()[0] == events_before
+
+
 def test_spawn_failure_auto_blocks_after_limit(kanban_home, all_assignees_spawnable):
     """N consecutive spawn failures on the same task → auto_blocked."""
     def _bad_spawn(task, ws):
@@ -2788,6 +2849,7 @@ def test_default_spawn_does_not_auto_load_any_skill(kanban_home, monkeypatch):
         return FakeProc()
 
     monkeypatch.setattr("subprocess.Popen", fake_popen)
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
 
     conn = kb.connect()
     try:
@@ -2832,6 +2894,7 @@ def test_default_spawn_raises_terminal_timeout_to_task_runtime(kanban_home, monk
         return FakeProc()
 
     monkeypatch.setattr("subprocess.Popen", fake_popen)
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
     monkeypatch.setenv("TERMINAL_TIMEOUT", "180")
     monkeypatch.delenv("TERMINAL_MAX_FOREGROUND_TIMEOUT", raising=False)
 
@@ -2866,6 +2929,7 @@ def test_default_spawn_preserves_longer_terminal_timeout(kanban_home, monkeypatc
         return FakeProc()
 
     monkeypatch.setattr("subprocess.Popen", fake_popen)
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
     monkeypatch.setenv("TERMINAL_TIMEOUT", "7200")
     monkeypatch.setenv("TERMINAL_MAX_FOREGROUND_TIMEOUT", "7200")
 
@@ -2899,6 +2963,7 @@ def test_default_spawn_leaves_terminal_timeout_without_runtime_cap(kanban_home, 
         return FakeProc()
 
     monkeypatch.setattr("subprocess.Popen", fake_popen)
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
     monkeypatch.setenv("TERMINAL_TIMEOUT", "180")
     monkeypatch.delenv("TERMINAL_MAX_FOREGROUND_TIMEOUT", raising=False)
 
@@ -3054,6 +3119,7 @@ def test_default_spawn_appends_per_task_skills(kanban_home, monkeypatch):
         return FakeProc()
 
     monkeypatch.setattr("subprocess.Popen", fake_popen)
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
 
     conn = kb.connect()
     try:
@@ -3101,6 +3167,7 @@ def test_default_spawn_passes_task_skills_verbatim(kanban_home, monkeypatch):
         return FakeProc()
 
     monkeypatch.setattr("subprocess.Popen", fake_popen)
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
 
     conn = kb.connect()
     try:
@@ -3682,6 +3749,8 @@ def test_gateway_dispatcher_disables_corrupt_board_without_traceback(
     import hermes_cli.config as _cfg_mod
     import hermes_cli.kanban_db as _kb
 
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "hermes-home"))
+
     runner = object.__new__(GatewayRunner)
     runner._running = True
     corrupt_db = tmp_path / "kanban.db"
@@ -3775,6 +3844,8 @@ def test_gateway_dispatcher_retries_corrupt_board_after_quarantine(
     from gateway.run import GatewayRunner
     import hermes_cli.config as _cfg_mod
     import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "hermes-home"))
 
     runner = object.__new__(GatewayRunner)
     runner._running = True

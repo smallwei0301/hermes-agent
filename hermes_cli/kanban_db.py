@@ -1263,6 +1263,22 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
 
+CREATE TABLE IF NOT EXISTS kanban_writer_requests (
+    request_id TEXT PRIMARY KEY,
+    protocol_version INTEGER NOT NULL,
+    db_path TEXT NOT NULL,
+    db_inode INTEGER NOT NULL,
+    schema_version INTEGER NOT NULL,
+    board TEXT NOT NULL,
+    actor_profile TEXT NOT NULL,
+    source TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    writer_pid INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_assignee_status ON tasks(assignee, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_status          ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_links_child           ON task_links(child_id);
@@ -1552,6 +1568,15 @@ def _cross_process_write_lock(conn: sqlite3.Connection):
         return
     with _cross_process_write_lock_path(path):
         yield
+
+
+def _single_writer_owns_path(path: Path) -> bool:
+    """Return the optional writer's PID/thread/path-bound owner capability."""
+    try:
+        from hermes_cli import kanban_writer
+        return kanban_writer.is_writer_owner(path)
+    except (ImportError, AttributeError):
+        return False
 
 
 @contextlib.contextmanager
@@ -1961,7 +1986,9 @@ def connect(
         _INITIALIZED_PATHS.discard(resolved)
         _INITIALIZED_IDENTITIES.pop(resolved, None)
 
-    with _cross_process_init_lock(path), _cross_process_write_lock_path(path):
+    owner_lock = (contextlib.nullcontext() if _single_writer_owns_path(path)
+                  else _cross_process_write_lock_path(path))
+    with _cross_process_init_lock(path), owner_lock:
         # Invalidate readiness while the owner probes/migrates. A worker that
         # starts during maintenance fails closed; the marker is republished
         # only after the exact inode/schema is ready.
@@ -2550,7 +2577,11 @@ def write_txn(conn: sqlite3.Connection):
     if conn_key in fenced:
         yield conn
         return
-    with _cross_process_write_lock(conn):
+    path = _connection_db_path(conn)
+    write_lock = (contextlib.nullcontext()
+                  if path is not None and _single_writer_owns_path(path)
+                  else _cross_process_write_lock(conn))
+    with write_lock:
         token = _FENCED_CONNECTIONS.set(fenced | {conn_key})
         try:
             _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")

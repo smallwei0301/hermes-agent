@@ -24,7 +24,6 @@ from .test_kanban_writer_process import (
 )
 
 
-pytestmark = pytest.mark.real_kanban_writer
 
 
 def _legacy_direct_insert(db_path: Path, title: str) -> None:

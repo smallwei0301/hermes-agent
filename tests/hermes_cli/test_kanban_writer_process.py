@@ -17,7 +17,6 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_writer as writer
 
 
-pytestmark = pytest.mark.real_kanban_writer
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROFILES = (
     "default",

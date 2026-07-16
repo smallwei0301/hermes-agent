@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -31,6 +33,15 @@ PROFILES = (
 def _init_board(db_path: Path) -> None:
     """Create an official board before it is activated for writer-only use."""
     kb.init_db(db_path)
+
+
+def _commit_writer_handoff(db_path: Path) -> None:
+    """Install the permanent requirement+tombstone under the legacy fence."""
+    with kb._cross_process_write_lock_path(db_path):
+        with writer.legacy_lock_handoff(
+            db_path, expected_holder_pid=os.getpid()
+        ) as handoff:
+            handoff.commit()
 
 
 def _spawn_writer(db_path: Path) -> subprocess.Popen[str]:
@@ -88,6 +99,7 @@ def _stop_writer(process: subprocess.Popen[str]) -> None:
 def writer_process(tmp_path: Path) -> Iterator[tuple[Path, subprocess.Popen[str]]]:
     db_path = tmp_path / "kanban.db"
     _init_board(db_path)
+    _commit_writer_handoff(db_path)
     process = _spawn_writer(db_path)
     try:
         _wait_until_ready(process, db_path)
@@ -290,6 +302,173 @@ def test_reused_request_id_rejects_changed_provenance_and_operation(
         assert conn.execute("SELECT COUNT(*) FROM task_comments").fetchone()[0] == 0
 
 
+def test_exact_request_replay_returns_original_result_without_duplicate_dml(
+    writer_process: tuple[Path, subprocess.Popen[str]],
+) -> None:
+    db_path, _ = writer_process
+    client = writer.KanbanWriterClient(
+        db_path, board="tour-platform", actor_profile="ava", source="worker"
+    )
+    first = client.mutate(
+        "create_task", {"title": "exact-replay"}, request_id="exact-replay"
+    )
+    second = client.mutate(
+        "create_task", {"title": "exact-replay"}, request_id="exact-replay"
+    )
+    assert second == first
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM kanban_writer_requests WHERE request_id='exact-replay'"
+        ).fetchone()[0] == 1
+
+
+def test_exact_replay_survives_writer_restart_and_token_rotation(tmp_path: Path) -> None:
+    db_path = tmp_path / "kanban.db"
+    _init_board(db_path)
+    _commit_writer_handoff(db_path)
+    first_process = _spawn_writer(db_path)
+    _wait_until_ready(first_process, db_path)
+    first_ready = json.loads(writer.writer_ready_path(db_path).read_text(encoding="utf-8"))
+    first_token = Path(first_ready["token_path"]).read_text(encoding="ascii")
+    client = writer.KanbanWriterClient(db_path, board="tour-platform")
+    first = client.mutate(
+        "create_task", {"title": "restart-replay"}, request_id="restart-replay"
+    )
+    _stop_writer(first_process)
+
+    second_process = _spawn_writer(db_path)
+    try:
+        _wait_until_ready(second_process, db_path)
+        second_ready = json.loads(
+            writer.writer_ready_path(db_path).read_text(encoding="utf-8")
+        )
+        second_token = Path(second_ready["token_path"]).read_text(encoding="ascii")
+        assert second_token != first_token
+        second = writer.KanbanWriterClient(
+            db_path, board="tour-platform"
+        ).mutate(
+            "create_task", {"title": "restart-replay"}, request_id="restart-replay"
+        )
+        assert second == first
+    finally:
+        _stop_writer(second_process)
+
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM kanban_writer_requests "
+            "WHERE request_id='restart-replay'"
+        ).fetchone()[0] == 1
+
+
+def test_raw_protocol_rejects_malformed_and_changed_db_identity_without_side_effects(
+    writer_process: tuple[Path, subprocess.Popen[str]],
+) -> None:
+    db_path, _ = writer_process
+    valid = _raw_request(db_path, request_id="raw-invalid")
+    malformed: list[str] = []
+
+    duplicate = json.dumps(valid, sort_keys=True, separators=(",", ":"))
+    malformed.append(duplicate[:-1] + f',"version":{writer.PROTOCOL_VERSION}' + "}")
+
+    extra = dict(valid)
+    extra["unexpected"] = "no"
+    malformed.append(json.dumps(extra, sort_keys=True, separators=(",", ":")))
+
+    missing = dict(valid)
+    missing.pop("operation")
+    malformed.append(json.dumps(missing, sort_keys=True, separators=(",", ":")))
+
+    wrong_type = dict(valid)
+    wrong_type["version"] = True
+    malformed.append(json.dumps(wrong_type, sort_keys=True, separators=(",", ":")))
+
+    non_finite = json.dumps(valid, sort_keys=True, separators=(",", ":"))
+    non_finite = non_finite.replace('"payload":{', '"payload":{"bad":NaN,', 1)
+    malformed.append(non_finite)
+
+    wrong_protocol = dict(valid)
+    wrong_protocol["version"] = writer.PROTOCOL_VERSION + 1
+    malformed.append(json.dumps(wrong_protocol, sort_keys=True, separators=(",", ":")))
+
+    wrong_inode = dict(valid)
+    db_inode = valid["expected_db_inode"]
+    assert type(db_inode) is int
+    wrong_inode["expected_db_inode"] = db_inode + 1
+    malformed.append(json.dumps(wrong_inode, sort_keys=True, separators=(",", ":")))
+
+    wrong_schema = dict(valid)
+    schema_version = valid["expected_schema_version"]
+    assert type(schema_version) is int
+    wrong_schema["expected_schema_version"] = schema_version + 1
+    malformed.append(json.dumps(wrong_schema, sort_keys=True, separators=(",", ":")))
+
+    for raw in malformed:
+        response = _raw_roundtrip(db_path, raw)
+        assert response.get("ok") is False
+
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM kanban_writer_requests WHERE request_id='raw-invalid'"
+        ).fetchone()[0] == 0
+
+
+def test_client_rejects_non_private_token_file(
+    writer_process: tuple[Path, subprocess.Popen[str]],
+) -> None:
+    db_path, _ = writer_process
+    ready = json.loads(writer.writer_ready_path(db_path).read_text(encoding="utf-8"))
+    token_path = Path(ready["token_path"])
+    token_path.chmod(0o644)
+    try:
+        with pytest.raises(writer.WriterUnavailableError, match="private|mode|token"):
+            writer.KanbanWriterClient(db_path).mutate(
+                "create_task", {"title": "unsafe token"}, request_id="unsafe-token"
+            )
+    finally:
+        token_path.chmod(0o600)
+
+
+def _raw_request(db_path: Path, *, request_id: str) -> dict[str, object]:
+    ready = json.loads(writer.writer_ready_path(db_path).read_text(encoding="utf-8"))
+    token = Path(ready["token_path"]).read_text(encoding="ascii").strip()
+    return {
+        "authentication_token": token,
+        "actor_profile": "ava",
+        "board": "tour-platform",
+        "expected_db_inode": ready["db_inode"],
+        "expected_schema_version": ready["schema_version"],
+        "operation": "create_task",
+        "payload": {"title": "must-not-run"},
+        "request_id": request_id,
+        "source": "worker",
+        "version": writer.PROTOCOL_VERSION,
+    }
+
+
+def _raw_roundtrip(db_path: Path, raw_json: str) -> dict[str, object]:
+    ready = json.loads(writer.writer_ready_path(db_path).read_text(encoding="utf-8"))
+    encoded = raw_json.encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(2)
+        peer.connect(ready["socket_path"])
+        peer.sendall(struct.pack("!I", len(encoded)) + encoded)
+        size = struct.unpack("!I", _recv_exact(peer, 4))[0]
+        return json.loads(_recv_exact(peer, size).decode("utf-8"))
+
+
+def _recv_exact(peer: socket.socket, size: int) -> bytes:
+    chunks: list[bytes] = []
+    while sum(map(len, chunks)) < size:
+        chunk = peer.recv(size - sum(map(len, chunks)))
+        if not chunk:
+            raise AssertionError("writer closed an incomplete response")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def test_readiness_is_published_only_after_requirement_socket_token_and_db_identity(
     tmp_path: Path,
 ) -> None:
@@ -297,6 +476,14 @@ def test_readiness_is_published_only_after_requirement_socket_token_and_db_ident
     _init_board(db_path)
     requirement_path = writer.writer_requirement_path(db_path)
     ready_path = writer.writer_ready_path(db_path)
+
+    refused = _spawn_writer(db_path)
+    stdout, stderr = refused.communicate(timeout=5)
+    assert refused.returncode != 0, f"stdout={stdout}\nstderr={stderr}"
+    assert not requirement_path.exists()
+    assert not ready_path.exists()
+
+    _commit_writer_handoff(db_path)
     process = _spawn_writer(db_path)
     try:
         _wait_until_ready(process, db_path)
@@ -309,13 +496,27 @@ def test_readiness_is_published_only_after_requirement_socket_token_and_db_ident
         assert ready["db_inode"] == db_path.stat().st_ino
         assert ready["schema_version"] == schema_version
         assert ready["writer_pid"] == process.pid
-        assert Path(ready["socket_path"]).is_socket()
-        assert Path(ready["token_path"]).is_file()
+        socket_path = Path(ready["socket_path"])
+        token_path = Path(ready["token_path"])
+        assert socket_path.is_socket()
+        assert token_path.is_file()
     finally:
         _stop_writer(process)
 
     assert requirement_path.is_file(), "graceful stop must remain fail closed"
+    assert writer.legacy_write_lock_path(db_path).is_dir()
     assert not ready_path.exists(), "ephemeral readiness must be removed on graceful stop"
+    assert not socket_path.exists()
+    assert not token_path.exists()
+    with kb.connect(db_path) as conn:
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        with pytest.raises(writer.WriterUnavailableError):
+            kb.create_task(conn, title="graceful stop cannot fall back")
+    with pytest.raises(IsADirectoryError):
+        with kb._cross_process_write_lock_path(db_path):
+            pytest.fail("old runtime must not acquire tombstoned lock")
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
 
 
 def test_sigkill_preserves_requirement_and_stale_readiness_cannot_authorize_fallback(
@@ -328,7 +529,13 @@ def test_sigkill_preserves_requirement_and_stale_readiness_cannot_authorize_fall
     process.communicate(timeout=5)
 
     assert requirement_path.is_file()
+    assert writer.legacy_write_lock_path(db_path).is_dir()
     with kb.connect(db_path) as conn:
         assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
         with pytest.raises(writer.WriterUnavailableError):
             kb.create_task(conn, title="stale readiness is not authority")
+    with pytest.raises(IsADirectoryError):
+        with kb._cross_process_write_lock_path(db_path):
+            pytest.fail("old runtime must remain fenced after SIGKILL")
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0

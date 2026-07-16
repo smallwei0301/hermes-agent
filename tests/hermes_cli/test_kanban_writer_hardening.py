@@ -16,6 +16,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_writer as writer
 
 from .test_kanban_writer_process import (
+    _commit_writer_handoff,
     _spawn_writer,
     _stop_writer,
     _wait_until_ready,
@@ -40,6 +41,7 @@ def _legacy_direct_insert(db_path: Path, title: str) -> None:
 def _started_writer(tmp_path: Path):
     db_path = tmp_path / "kanban.db"
     kb.init_db(db_path)
+    _commit_writer_handoff(db_path)
     process = _spawn_writer(db_path)
     _wait_until_ready(process, db_path)
     return db_path, process
@@ -108,6 +110,7 @@ def test_handoff_aborts_when_another_process_preopened_legacy_lock_inode(
     db_path = tmp_path / "kanban.db"
     kb.init_db(db_path)
     lock_path = writer.legacy_write_lock_path(db_path)
+    original_inode = lock_path.stat().st_ino
     helper = subprocess.Popen(
         [
             sys.executable,
@@ -128,13 +131,37 @@ def test_handoff_aborts_when_another_process_preopened_legacy_lock_inode(
         assert helper.stdout.readline().strip() == "READY"
         with kb._cross_process_write_lock_path(db_path):
             with pytest.raises(writer.WriterHandoffError, match="open|holder|inode"):
-                writer.install_legacy_lock_tombstone(
+                with writer.legacy_lock_handoff(
                     db_path, expected_holder_pid=os.getpid()
-                )
+                ):
+                    pytest.fail("pre-open holder must be detected before handoff yields")
         assert lock_path.is_file()
+        assert lock_path.stat().st_ino == original_inode
     finally:
         helper.terminate()
         helper.communicate(timeout=5)
+
+
+def test_handoff_context_rolls_back_same_inode_when_activation_fails(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "kanban.db"
+    kb.init_db(db_path)
+    lock_path = writer.legacy_write_lock_path(db_path)
+    requirement_path = writer.writer_requirement_path(db_path)
+    original_inode = lock_path.stat().st_ino
+
+    with kb._cross_process_write_lock_path(db_path):
+        with pytest.raises(RuntimeError, match="activation failed"):
+            with writer.legacy_lock_handoff(
+                db_path, expected_holder_pid=os.getpid()
+            ):
+                assert lock_path.is_dir()
+                assert requirement_path.is_file()
+                raise RuntimeError("activation failed")
+        assert lock_path.is_file()
+        assert lock_path.stat().st_ino == original_inode
+        assert not requirement_path.exists()
 
 
 def test_legacy_lock_path_tombstone_blocks_old_direct_writer_even_after_writer_stops(
@@ -144,9 +171,10 @@ def test_legacy_lock_path_tombstone_blocks_old_direct_writer_even_after_writer_s
     kb.init_db(db_path)
 
     with kb._cross_process_write_lock_path(db_path):
-        writer.install_legacy_lock_tombstone(
+        with writer.legacy_lock_handoff(
             db_path, expected_holder_pid=os.getpid()
-        )
+        ) as handoff:
+            handoff.commit()
 
     legacy_path = writer.legacy_write_lock_path(db_path)
     assert legacy_path.is_dir()
@@ -242,63 +270,142 @@ def test_dispatch_spawn_executes_once_in_caller_while_cas_mutations_use_writer(
 
 def test_every_runtime_dml_function_is_rpc_entrypoint_or_owner_only_closed_helper() -> None:
     tree = ast.parse(inspect.getsource(kb))
-    functions = {
-        node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
-    }
     table_names = {
-        "tasks",
-        "task_events",
-        "task_comments",
-        "task_runs",
-        "task_links",
-        "kanban_notify_subs",
-        "task_attachments",
-        "task_resources",
+        "tasks", "task_events", "task_comments", "task_runs", "task_links",
+        "kanban_notify_subs", "task_attachments", "task_resources",
         "kanban_writer_requests",
     }
+    verbs = ("INSERT ", "UPDATE ", "DELETE ", "REPLACE ")
 
-    def contains_runtime_dml(node: ast.FunctionDef) -> bool:
-        for call in ast.walk(node):
-            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+    class Inventory(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.stack: list[str] = []
+            self.nodes: dict[str, ast.AST] = {}
+
+        def _visit_function(self, node: ast.AST, name: str) -> None:
+            qualified = ".".join((*self.stack, name))
+            self.nodes[qualified] = node
+            self.stack.append(name)
+            self.generic_visit(node)
+            self.stack.pop()
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self._visit_function(node, node.name)
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self._visit_function(node, node.name)
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            self.stack.append(node.name)
+            self.generic_visit(node)
+            self.stack.pop()
+
+    inventory = Inventory()
+    inventory.visit(tree)
+    simple_names: dict[str, set[str]] = {}
+    for qualified in inventory.nodes:
+        simple_names.setdefault(qualified.rsplit(".", 1)[-1], set()).add(qualified)
+
+    static_dml: set[str] = set()
+    dynamic_sql: set[str] = set()
+    graph: dict[str, set[str]] = {name: set() for name in inventory.nodes}
+
+    def owned_calls(root: ast.AST) -> list[ast.Call]:
+        class Calls(ast.NodeVisitor):
+            def __init__(self) -> None:
+                self.root = root
+                self.calls: list[ast.Call] = []
+
+            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                if node is self.root:
+                    self.generic_visit(node)
+
+            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                if node is self.root:
+                    self.generic_visit(node)
+
+            def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                if node is self.root:
+                    self.generic_visit(node)
+
+            def visit_Call(self, node: ast.Call) -> None:
+                self.calls.append(node)
+                self.generic_visit(node)
+
+        visitor = Calls()
+        visitor.visit(root)
+        return visitor.calls
+
+    for qualified, node in inventory.nodes.items():
+        for call in owned_calls(node):
+            if not isinstance(call, ast.Call):
                 continue
-            if call.func.attr not in {"execute", "executemany", "executescript"} or not call.args:
+            target: str | None = None
+            if isinstance(call.func, ast.Name):
+                matches = simple_names.get(call.func.id, set())
+                if len(matches) == 1:
+                    target = next(iter(matches))
+            elif isinstance(call.func, ast.Attribute):
+                matches = simple_names.get(call.func.attr, set())
+                if len(matches) == 1:
+                    target = next(iter(matches))
+            if target is not None and target != qualified:
+                graph[qualified].add(target)
+
+            if not isinstance(call.func, ast.Attribute):
+                continue
+            if call.func.attr not in {"execute", "executemany", "executescript"}:
+                continue
+            if not call.args:
+                dynamic_sql.add(qualified)
                 continue
             try:
                 sql = ast.literal_eval(call.args[0])
             except (ValueError, TypeError):
+                dynamic_sql.add(qualified)
                 continue
             if not isinstance(sql, str):
+                dynamic_sql.add(qualified)
                 continue
             normalized = " ".join(sql.upper().split())
-            if any(verb in normalized for verb in ("INSERT ", "UPDATE ", "DELETE ", "REPLACE ")) and any(
+            if any(verb in normalized for verb in verbs) and any(
                 table.upper() in normalized for table in table_names
             ):
-                return True
-        return False
+                static_dml.add(qualified)
 
-    actual_dml = {name for name, node in functions.items() if contains_runtime_dml(node)}
-    classified = (
-        set(writer.RPC_MUTATIONS)
-        | set(writer.OWNER_ONLY_DML_HELPERS)
-        | set(writer.MAINTENANCE_DML_FUNCTIONS)
-    )
-    assert actual_dml == classified
-
+    rpc = set(writer.RPC_MUTATIONS)
     owner_only = set(writer.OWNER_ONLY_DML_HELPERS)
-    allowed_callers = owner_only | set(writer.RPC_MUTATIONS) | set(
-        writer.MAINTENANCE_DML_FUNCTIONS
-    )
-    violations: list[tuple[str, str]] = []
-    for caller_name, node in functions.items():
-        called = {
-            call.func.id
-            for call in ast.walk(node)
-            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-        }
-        for helper in called & owner_only:
-            if caller_name not in allowed_callers:
-                violations.append((caller_name, helper))
-    assert violations == []
+    maintenance = set(writer.MAINTENANCE_DML_FUNCTIONS)
+    reviewed_dynamic = set(writer.DYNAMIC_SQL_FUNCTIONS)
+    assert rpc.isdisjoint(owner_only)
+    assert rpc.isdisjoint(maintenance)
+    assert owner_only.isdisjoint(maintenance)
+    assert static_dml == rpc | owner_only | maintenance
+    assert dynamic_sql == reviewed_dynamic
+
+    def reachable(roots: set[str], *, stop_at_rpc: bool = False) -> set[str]:
+        seen: set[str] = set()
+        pending = list(roots)
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            if stop_at_rpc and current in rpc and current not in roots:
+                continue
+            pending.extend(graph.get(current, ()))
+        return seen
+
+    from_rpc = reachable(rpc)
+    assert owner_only <= from_rpc, "owner-only DML helpers must be reachable from RPC roots"
+
+    runtime_roots = {
+        name for name in inventory.nodes
+        if "." not in name and name not in rpc | owner_only | maintenance
+    }
+    for root in runtime_roots:
+        escaped = reachable({root}, stop_at_rpc=True) & owner_only
+        assert escaped == set(), f"unclassified runtime root {root} reaches {escaped}"
 
 
 def _ledger_writer_for_operation(db_path: Path, operation: str) -> int:

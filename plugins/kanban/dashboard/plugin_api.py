@@ -1958,8 +1958,32 @@ def dispatch(
     board: Optional[str] = Query(None),
 ):
     board = _resolve_board(board)
-    conn = _conn(board=board)
+    import importlib
+
+    lock_helpers = importlib.import_module("gateway.kanban_watchers")
+    dispatcher_lock_path = kanban_db.kanban_home() / "kanban" / ".dispatcher.lock"
+    dispatcher_lock_handle, dispatcher_lock_state = (
+        lock_helpers._acquire_singleton_lock(dispatcher_lock_path)
+    )
+    if dispatcher_lock_state != "held" or dispatcher_lock_handle is None:
+        from hermes_cli.kanban_writer import (
+            dispatcher_lock_inode_for_current_process,
+        )
+
+        if dispatcher_lock_inode_for_current_process() is None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "dispatcher singleton lock "
+                    f"{dispatcher_lock_state} at {dispatcher_lock_path}; "
+                    "refusing quick-dispatch before claim"
+                ),
+            )
+        dispatcher_lock_handle = None
+
+    conn = None
     try:
+        conn = _conn(board=board)
         result = kanban_db.dispatch_once(
             conn, dry_run=dry_run, max_spawn=max_n, board=board,
         )
@@ -1969,7 +1993,10 @@ def dispatch(
         except TypeError:
             return {"result": str(result)}
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
+        if dispatcher_lock_handle is not None:
+            lock_helpers._release_singleton_lock(dispatcher_lock_handle)
 
 
 # ---------------------------------------------------------------------------

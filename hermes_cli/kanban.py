@@ -2152,16 +2152,42 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         max_in_progress_per_profile = None
         max_in_progress = None
         max_spawn = getattr(args, "max", None)
-    with kb.connect_closing() as conn:
-        res = kb.dispatch_once(
-            conn,
-            dry_run=args.dry_run,
-            max_spawn=max_spawn,
-            max_in_progress=max_in_progress,
-            failure_limit=getattr(args, "failure_limit", kb.DEFAULT_SPAWN_FAILURE_LIMIT),
-            default_assignee=default_assignee,
-            max_in_progress_per_profile=max_in_progress_per_profile,
+    import importlib
+
+    lock_helpers = importlib.import_module("gateway.kanban_watchers")
+    dispatcher_lock_path = kb.kanban_home() / "kanban" / ".dispatcher.lock"
+    dispatcher_lock_handle, dispatcher_lock_state = (
+        lock_helpers._acquire_singleton_lock(dispatcher_lock_path)
+    )
+    if dispatcher_lock_state != "held" or dispatcher_lock_handle is None:
+        from hermes_cli.kanban_writer import (
+            dispatcher_lock_inode_for_current_process,
         )
+
+        if dispatcher_lock_inode_for_current_process() is None:
+            print(
+                "hermes kanban dispatch: dispatcher singleton lock "
+                f"{dispatcher_lock_state} at {dispatcher_lock_path}; "
+                "refusing one-shot dispatch before claim.",
+                file=sys.stderr,
+            )
+            return 2
+        dispatcher_lock_handle = None
+
+    try:
+        with kb.connect_closing() as conn:
+            res = kb.dispatch_once(
+                conn,
+                dry_run=args.dry_run,
+                max_spawn=max_spawn,
+                max_in_progress=max_in_progress,
+                failure_limit=getattr(args, "failure_limit", kb.DEFAULT_SPAWN_FAILURE_LIMIT),
+                default_assignee=default_assignee,
+                max_in_progress_per_profile=max_in_progress_per_profile,
+            )
+    finally:
+        if dispatcher_lock_handle is not None:
+            lock_helpers._release_singleton_lock(dispatcher_lock_handle)
     if getattr(args, "json", False):
         print(json.dumps({
             "reclaimed": res.reclaimed,

@@ -115,7 +115,9 @@ RPC_MUTATIONS = (
     "_delete_attachment_mutation",
     "recompute_ready",
     "_claim_task_mutation",
+    "_dispatch_claim_task_mutation",
     "claim_review_task",
+    "_dispatch_claim_review_task_mutation",
     "heartbeat_claim",
     "_extend_stale_claim_mutation",
     "_defer_stale_claim_mutation",
@@ -152,6 +154,8 @@ RPC_MUTATIONS = (
 )
 DISPATCHER_MAINTENANCE_RPC_MUTATIONS = (
     "_assign_default_assignee",
+    "_dispatch_claim_review_task_mutation",
+    "_dispatch_claim_task_mutation",
     "_defer_stale_claim_mutation",
     "_extend_stale_claim_mutation",
     "_record_dead_worker_mutation",
@@ -223,7 +227,9 @@ SAFE_CANONICAL_RPC_MUTATIONS = (
     "_reclaim_task_mutation",
     "_set_worker_pid",
     "claim_review_task",
+    "_dispatch_claim_review_task_mutation",
     "_claim_task_mutation",
+    "_dispatch_claim_task_mutation",
     "create_task",
     "assign_task",
     "link_tasks",
@@ -960,6 +966,13 @@ def _dispatcher_lock_inode_for_peer(
         return opened.st_ino if owners == [peer.pid] else None
     finally:
         os.close(descriptor)
+
+
+def dispatcher_lock_inode_for_current_process() -> int | None:
+    """Return the verified dispatcher-lock inode when this process owns it."""
+    return _dispatcher_lock_inode_for_peer(
+        PeerCredentials(pid=os.getpid(), uid=os.getuid(), gid=os.getgid())
+    )
 
 
 def _error_response(exc: BaseException, request_id: str = "") -> dict[str, Any]:

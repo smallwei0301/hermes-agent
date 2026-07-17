@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -77,6 +78,71 @@ def test_board_empty(client):
     assert data["tenants"] == []
     assert data["assignees"] == []
     assert data["latest_event_id"] == 0
+
+
+def test_dispatch_endpoint_refuses_external_dispatcher_owner(client, kanban_home):
+    """Dashboard quick-dispatch must not race the gateway dispatcher owner."""
+    lock_path = kb.kanban_home() / "kanban" / ".dispatcher.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.touch(mode=0o600, exist_ok=True)
+    os.chmod(lock_path, 0o600)
+    script = (
+        "import fcntl,sys; "
+        "f=open(sys.argv[1],'a+b'); "
+        "fcntl.flock(f,fcntl.LOCK_EX); "
+        "print('ready',flush=True); "
+        "sys.stdin.read(1)"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", script, str(lock_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert holder.stdout is not None
+    assert holder.stdout.readline().strip() == "ready"
+    try:
+        response = client.post("/api/plugins/kanban/dispatch?dry_run=true")
+    finally:
+        if holder.stdin is not None:
+            holder.stdin.write("x")
+            holder.stdin.flush()
+        holder.wait(timeout=5)
+
+    assert response.status_code == 409
+    assert "dispatcher singleton lock contended" in response.json()["detail"]
+
+
+def test_dispatch_endpoint_allows_current_process_lock_owner(client):
+    """The gateway process that already owns the singleton may quick-dispatch."""
+    from gateway.kanban_watchers import (
+        _acquire_singleton_lock,
+        _release_singleton_lock,
+    )
+
+    lock_path = kb.kanban_home() / "kanban" / ".dispatcher.lock"
+    handle, state = _acquire_singleton_lock(lock_path)
+    assert state == "held" and handle is not None
+    try:
+        response = client.post("/api/plugins/kanban/dispatch?dry_run=true")
+    finally:
+        _release_singleton_lock(handle)
+    assert response.status_code == 200
+
+
+def test_dispatch_endpoint_releases_temporary_singleton(client):
+    """A standalone dashboard quick-dispatch must release its temporary lease."""
+    from gateway.kanban_watchers import (
+        _acquire_singleton_lock,
+        _release_singleton_lock,
+    )
+
+    response = client.post("/api/plugins/kanban/dispatch?dry_run=true")
+    assert response.status_code == 200
+    lock_path = kb.kanban_home() / "kanban" / ".dispatcher.lock"
+    handle, state = _acquire_singleton_lock(lock_path)
+    assert state == "held" and handle is not None
+    _release_singleton_lock(handle)
 
 
 # ---------------------------------------------------------------------------

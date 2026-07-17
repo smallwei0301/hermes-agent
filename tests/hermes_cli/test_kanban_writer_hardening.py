@@ -1230,6 +1230,154 @@ def test_activated_complete_preserves_hallucinated_cards_error_and_audit(
         assert "completed" not in kinds
 
 
+def test_dispatch_requires_maintenance_authorization_before_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unauthorized dispatch caller must not leave a claim without a PID."""
+    hermes_home = tmp_path / "hermes-home"
+    hermes_home.mkdir(mode=0o700)
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    db_path, process = _started_writer(tmp_path)
+    client = writer.KanbanWriterClient(
+        db_path, board="tour-platform", actor_profile="ava", source="manual"
+    )
+    try:
+        task_id = client.mutate(
+            "create_task",
+            {"title": "authorization-before-claim", "assignee": "ava"},
+            request_id="auth-before-claim-create",
+        )
+        spawned: list[str] = []
+        monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: True)
+        monkeypatch.setattr(kb, "kanban_db_path", lambda board=None: db_path)
+        monkeypatch.setattr(kb, "release_stale_claims", lambda conn: [])
+        monkeypatch.setattr(kb, "detect_stale_running", lambda conn, **kwargs: [])
+        monkeypatch.setattr(kb, "detect_crashed_workers", lambda conn: [])
+        monkeypatch.setattr(kb, "enforce_max_runtime", lambda conn: [])
+
+        with kb.connect(db_path) as conn:
+            with pytest.raises(
+                (writer.WriterAuthenticationError, kb.DispatchQuarantinedError)
+            ):
+                kb.dispatch_once(
+                    conn,
+                    spawn_fn=lambda task, _workspace: spawned.append(task.id) or 424241,
+                    board="tour-platform",
+                    max_spawn=1,
+                )
+
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as check:
+            task_state = check.execute(
+                "SELECT status, current_run_id, worker_pid FROM tasks WHERE id=?",
+                (task_id,),
+            ).fetchone()
+            run_count = check.execute(
+                "SELECT COUNT(*) FROM task_runs WHERE task_id=?", (task_id,)
+            ).fetchone()[0]
+        assert task_state == ("ready", None, None)
+        assert run_count == 0
+        assert spawned == []
+    finally:
+        _stop_writer(process)
+
+
+def test_review_dispatch_requires_maintenance_authorization_before_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unauthorized review dispatch must not create a run before PID auth."""
+    hermes_home = tmp_path / "hermes-home"
+    hermes_home.mkdir(mode=0o700)
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    db_path = tmp_path / "kanban.db"
+    kb.init_db(db_path)
+    with kb.connect_closing(db_path) as conn:
+        task_id = kb.create_task(conn, title="review-auth-before-claim", assignee="ava")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='review' WHERE id=?", (task_id,))
+    _commit_writer_handoff(db_path)
+    process = _spawn_writer(db_path)
+    _wait_until_ready(process, db_path)
+    spawned: list[str] = []
+    try:
+        monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: True)
+        monkeypatch.setattr(kb, "kanban_db_path", lambda board=None: db_path)
+        monkeypatch.setattr(kb, "release_stale_claims", lambda conn: [])
+        monkeypatch.setattr(kb, "detect_stale_running", lambda conn, **kwargs: [])
+        monkeypatch.setattr(kb, "detect_crashed_workers", lambda conn: [])
+        monkeypatch.setattr(kb, "enforce_max_runtime", lambda conn: [])
+        with kb.connect(db_path) as conn:
+            with pytest.raises(
+                (writer.WriterAuthenticationError, kb.DispatchQuarantinedError)
+            ):
+                kb.dispatch_once(
+                    conn,
+                    spawn_fn=lambda task, _workspace: spawned.append(task.id) or 424242,
+                    board="tour-platform",
+                    max_spawn=1,
+                )
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as check:
+            task_state = check.execute(
+                "SELECT status, current_run_id, worker_pid FROM tasks WHERE id=?",
+                (task_id,),
+            ).fetchone()
+            run_count = check.execute(
+                "SELECT COUNT(*) FROM task_runs WHERE task_id=?", (task_id,)
+            ).fetchone()[0]
+        assert task_state == ("review", None, None)
+        assert run_count == 0
+        assert spawned == []
+    finally:
+        _stop_writer(process)
+
+
+def test_authorized_dispatcher_claims_ready_and_review_through_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both dispatcher claim lanes must succeed for the exact lock owner."""
+    db_path = tmp_path / "kanban.db"
+    kb.init_db(db_path)
+    with kb.connect_closing(db_path) as conn:
+        ready_id = kb.create_task(conn, title="authorized-ready", assignee="ava")
+        review_id = kb.create_task(conn, title="authorized-review", assignee="rita")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='review' WHERE id=?", (review_id,))
+    _commit_writer_handoff(db_path)
+    lock_handle = _hold_dispatcher_lock(tmp_path, monkeypatch)
+    process = _spawn_writer(db_path)
+    try:
+        _wait_until_ready(process, db_path)
+        expected_inode = writer.dispatcher_lock_inode_for_current_process()
+        assert expected_inode is not None
+        with kb.connect(db_path) as conn:
+            ready_claim = getattr(kb, "_dispatch_claim_task_mutation")(
+                conn, ready_id, claimer="authorized-ready"
+            )
+            review_claim = getattr(kb, "_dispatch_claim_review_task_mutation")(
+                conn, review_id, claimer="authorized-review"
+            )
+        assert ready_claim is not None and ready_claim.status == "running"
+        assert review_claim is not None and review_claim.status == "running"
+        assert ready_claim.current_run_id is not None
+        assert review_claim.current_run_id is not None
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as check:
+            rows = check.execute(
+                "SELECT operation, peer_pid, dispatcher_lock_inode "
+                "FROM kanban_writer_requests "
+                "WHERE operation IN (?, ?) ORDER BY operation",
+                (
+                    "_dispatch_claim_review_task_mutation",
+                    "_dispatch_claim_task_mutation",
+                ),
+            ).fetchall()
+        assert rows == [
+            ("_dispatch_claim_review_task_mutation", os.getpid(), expected_inode),
+            ("_dispatch_claim_task_mutation", os.getpid(), expected_inode),
+        ]
+    finally:
+        _stop_writer(process)
+        _release_dispatcher_lock(lock_handle)
+
+
 def test_dispatch_spawn_executes_once_in_caller_while_cas_mutations_use_writer(
     writer_process: tuple[Path, subprocess.Popen[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:

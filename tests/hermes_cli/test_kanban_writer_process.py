@@ -1025,6 +1025,19 @@ def test_all_declared_safe_canonical_mutations_route_through_rpc(
         claimable = kb.create_task(
             conn, title="safe-claim", assignee="ava", created_by="default"
         )
+        dispatcher_claimable = kb.create_task(
+            conn,
+            title="safe-dispatcher-claim",
+            assignee="ava",
+            created_by="default",
+        )
+        dispatcher_claim = getattr(kb, "_dispatch_claim_task_mutation")(
+            conn, dispatcher_claimable, claimer="matrix-dispatcher"
+        )
+        assert (
+            isinstance(dispatcher_claim, kb.Task)
+            and dispatcher_claim.id == dispatcher_claimable
+        )
         reviewable = kb.create_task(
             conn,
             title="safe-review-claim",
@@ -1033,6 +1046,10 @@ def test_all_declared_safe_canonical_mutations_route_through_rpc(
         )
         review_claim = kb.claim_review_task(conn, reviewable, claimer="matrix-review")
         assert review_claim is None
+        dispatcher_review_claim = getattr(
+            kb, "_dispatch_claim_review_task_mutation"
+        )(conn, reviewable, claimer="matrix-dispatcher-review")
+        assert dispatcher_review_claim is None
         claimed = kb.claim_task(conn, claimable, claimer="matrix")
         assert isinstance(claimed, kb.Task) and claimed.id == claimable
         assert kb.heartbeat_claim(conn, claimable, claimer="matrix") is True

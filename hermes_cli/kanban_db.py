@@ -4051,15 +4051,32 @@ def _claim_task_mutation(
     return claimed
 
 
-def claim_task(
+def _dispatch_claim_task_mutation(
     conn: sqlite3.Connection,
     task_id: str,
     *,
     ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None,
 ) -> Optional[Task]:
+    """Dispatcher-only ready claim; Writer authorizes the lock owner first."""
+    return _claim_task_mutation(
+        conn, task_id, ttl_seconds=ttl_seconds, claimer=claimer
+    )
+
+
+def claim_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    ttl_seconds: Optional[int] = None,
+    claimer: Optional[str] = None,
+    _dispatcher: bool = False,
+) -> Optional[Task]:
     """Claim through the canonical mutation path; fire hook only in caller."""
-    claimed = _claim_task_mutation(
+    mutation = (
+        _dispatch_claim_task_mutation if _dispatcher else _claim_task_mutation
+    )
+    claimed = mutation(
         conn, task_id, ttl_seconds=ttl_seconds, claimer=claimer
     )
     if claimed is None:
@@ -4149,6 +4166,19 @@ def claim_review_task(
             run_id=run_id,
         )
         return get_task(conn, task_id)
+
+
+def _dispatch_claim_review_task_mutation(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    ttl_seconds: Optional[int] = None,
+    claimer: Optional[str] = None,
+) -> Optional[Task]:
+    """Dispatcher-only review claim; authorize before changing task state."""
+    return claim_review_task(
+        conn, task_id, ttl_seconds=ttl_seconds, claimer=claimer
+    )
 
 
 def heartbeat_claim(
@@ -8561,7 +8591,9 @@ def _dispatch_once_locked(
                     _per_profile_running.get(row_assignee, 0) + 1
                 )
             continue
-        claimed = claim_task(conn, row["id"], ttl_seconds=ttl_seconds)
+        claimed = claim_task(
+            conn, row["id"], ttl_seconds=ttl_seconds, _dispatcher=True
+        )
         if claimed is None:
             continue
         try:
@@ -8749,7 +8781,9 @@ def _dispatch_once_locked(
         if dry_run:
             result.spawned.append((row["id"], row["assignee"], ""))
             continue
-        claimed = claim_review_task(conn, row["id"], ttl_seconds=ttl_seconds)
+        claimed = _dispatch_claim_review_task_mutation(
+            conn, row["id"], ttl_seconds=ttl_seconds
+        )
         if claimed is None:
             continue
         try:

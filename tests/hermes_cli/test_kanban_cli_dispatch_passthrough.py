@@ -9,12 +9,33 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+
+def _external_dispatcher_lock(lock_path):
+    """Hold the dispatcher FLOCK in another PID until the context exits."""
+    script = (
+        "import fcntl,sys; "
+        "f=open(sys.argv[1],'a+b'); "
+        "fcntl.flock(f,fcntl.LOCK_EX); "
+        "print('ready',flush=True); "
+        "sys.stdin.read(1)"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script, str(lock_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    assert proc.stdout.readline().strip() == "ready"
+    return proc
 
 
 @pytest.fixture()
@@ -69,6 +90,66 @@ def test_cli_dispatch_passes_max_in_progress_from_config(isolated_kanban_home, m
     )
     assert captured.get("default_assignee") == "default"
     assert captured.get("max_in_progress_per_profile") == 2
+
+
+def test_cli_dispatch_refuses_contended_singleton_before_dispatch_once(
+    isolated_kanban_home, monkeypatch, capsys
+):
+    """A one-shot CLI must not claim while the gateway owns dispatcher.lock."""
+    from hermes_cli import kanban as kb_cli
+    from hermes_cli import kanban_db
+
+    lock_path = kanban_db.kanban_home() / "kanban" / ".dispatcher.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.touch(mode=0o600, exist_ok=True)
+    os.chmod(lock_path, 0o600)
+    holder = _external_dispatcher_lock(lock_path)
+    called = []
+    monkeypatch.setattr(
+        kanban_db,
+        "dispatch_once",
+        lambda *_args, **_kwargs: called.append(True),
+    )
+    try:
+        result = kb_cli._cmd_dispatch(
+            argparse.Namespace(dry_run=False, max=1, failure_limit=2, json=False)
+        )
+    finally:
+        if holder.stdin is not None:
+            holder.stdin.write("x")
+            holder.stdin.flush()
+        holder.wait(timeout=5)
+
+    assert result == 2
+    assert called == []
+    assert "dispatcher singleton lock contended" in capsys.readouterr().err
+
+
+def test_top_level_cli_propagates_dispatch_contention_exit_code(
+    isolated_kanban_home, monkeypatch
+):
+    """The real ``hermes`` entrypoint must expose fail-closed contention as exit 2."""
+    from hermes_cli import kanban_db
+    from hermes_cli import main as cli_main
+
+    lock_path = kanban_db.kanban_home() / "kanban" / ".dispatcher.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.touch(mode=0o600, exist_ok=True)
+    os.chmod(lock_path, 0o600)
+    holder = _external_dispatcher_lock(lock_path)
+    monkeypatch.setattr(
+        sys, "argv", ["hermes", "kanban", "dispatch", "--max", "1"]
+    )
+    try:
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main.main()
+    finally:
+        if holder.stdin is not None:
+            holder.stdin.write("x")
+            holder.stdin.flush()
+            holder.stdin.close()
+        holder.wait(timeout=5)
+    assert exc_info.value.code == 2
 
 
 def test_cli_max_flag_overrides_config_max_spawn(isolated_kanban_home, monkeypatch):

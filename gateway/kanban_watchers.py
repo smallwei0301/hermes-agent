@@ -326,6 +326,25 @@ class GatewayKanbanWatchersMixin:
                                         sub.get("task_id"), platform or "<missing>",
                                     )
                                     continue
+                                # Avoid an authenticated maintenance mutation for an
+                                # idle subscription: every Writer RPC needs a durable
+                                # request-id replay record, so polling every idle
+                                # subscription would grow that ledger forever. This
+                                # SELECT is only an optimization; correctness remains in
+                                # the authorized atomic claim below. A concurrent claim
+                                # can make that call return no events, while an event
+                                # arriving after an empty prefilter waits for the next
+                                # tick without being lost.
+                                _, pending_events = _kb.unseen_events_for_sub(
+                                    conn,
+                                    task_id=sub["task_id"],
+                                    platform=sub["platform"],
+                                    chat_id=sub["chat_id"],
+                                    thread_id=sub.get("thread_id") or "",
+                                    kinds=TERMINAL_KINDS,
+                                )
+                                if not pending_events:
+                                    continue
                                 old_cursor, cursor, events = _kb.claim_unseen_events_for_sub(
                                     conn,
                                     task_id=sub["task_id"],

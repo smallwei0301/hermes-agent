@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import socket
@@ -187,6 +188,77 @@ def test_real_module_process_accepts_authenticated_attributed_envelope(
             {"title": "must be denied", "created_by": "ava"},
             request_id="bad-auth",
         )
+
+
+def test_idle_notifier_ticks_do_not_grow_writer_ledger(
+    writer_process: tuple[Path, subprocess.Popen[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two real activated notifier polls must not persist no-op requests."""
+    from gateway.config import Platform
+    from gateway.run import GatewayRunner
+
+    db_path, _process = writer_process
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    client = writer.KanbanWriterClient(
+        db_path,
+        board="tour-platform",
+        actor_profile="ava",
+        source="gateway",
+    )
+    task_id = client.mutate(
+        "create_task",
+        {
+            "title": "idle notifier",
+            "created_by": "ava",
+        },
+        request_id="idle-notifier-task",
+    )
+    client.mutate(
+        "add_notify_sub",
+        {
+            "task_id": task_id,
+            "platform": "telegram",
+            "chat_id": "chat-idle",
+            "notifier_profile": "ava",
+        },
+        request_id="idle-notifier-sub",
+    )
+
+    class Adapter:
+        async def send(self, *_args, **_kwargs):
+            pytest.fail("idle notifier unexpectedly attempted delivery")
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.adapters = {Platform.TELEGRAM: Adapter()}
+    runner._kanban_sub_fail_counts = {}
+    runner._kanban_notifier_profile = "ava"
+    real_sleep = asyncio.sleep
+
+    async def run_tick() -> None:
+        runner._running = True
+
+        async def fake_sleep(delay: float) -> None:
+            if delay == 5:
+                return
+            runner._running = False
+            await real_sleep(0)
+
+        monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+        await runner._kanban_notifier_watcher(interval=1)
+
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        ledger_before = conn.execute(
+            "SELECT COUNT(*) FROM kanban_writer_requests"
+        ).fetchone()[0]
+    asyncio.run(run_tick())
+    asyncio.run(run_tick())
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        ledger_after = conn.execute(
+            "SELECT COUNT(*) FROM kanban_writer_requests"
+        ).fetchone()[0]
+
+    assert ledger_after == ledger_before
 
 
 def test_seven_clients_write_sequentially_through_exactly_one_process_pid(

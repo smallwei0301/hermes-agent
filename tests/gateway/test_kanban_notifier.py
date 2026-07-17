@@ -105,6 +105,85 @@ def test_kanban_notifier_claim_prevents_second_watcher_send(tmp_path, monkeypatc
     assert adapter2.sent == []
 
 
+def test_kanban_notifier_idle_subscription_does_not_claim(tmp_path, monkeypatch):
+    """An idle subscription must not create a no-op Writer dedupe record."""
+    db_path = tmp_path / "idle-subscription.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+
+    conn = kb.connect()
+    try:
+        task_id = kb.create_task(conn, title="idle notify", assignee="worker")
+        kb.add_notify_sub(
+            conn,
+            task_id=task_id,
+            platform="telegram",
+            chat_id="chat-1",
+        )
+    finally:
+        conn.close()
+
+    real_claim = kb.claim_unseen_events_for_sub
+    claim_calls = 0
+
+    def counting_claim(*args, **kwargs):
+        nonlocal claim_calls
+        claim_calls += 1
+        return real_claim(*args, **kwargs)
+
+    monkeypatch.setattr(kb, "claim_unseen_events_for_sub", counting_claim)
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert adapter.sent == []
+    assert claim_calls == 0
+
+
+def test_kanban_notifier_event_after_empty_prefilter_arrives_next_tick(
+    tmp_path,
+    monkeypatch,
+):
+    """An event arriving after an empty prefilter is delayed, never lost."""
+    db_path = tmp_path / "prefilter-race.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+
+    conn = kb.connect()
+    try:
+        task_id = kb.create_task(conn, title="prefilter race", assignee="worker")
+        kb.add_notify_sub(
+            conn,
+            task_id=task_id,
+            platform="telegram",
+            chat_id="chat-1",
+        )
+    finally:
+        conn.close()
+
+    real_unseen = kb.unseen_events_for_sub
+    injected = False
+
+    def inject_after_read(conn, **kwargs):
+        nonlocal injected
+        result = real_unseen(conn, **kwargs)
+        if not injected:
+            injected = True
+            kb._append_event(conn, task_id, kind="blocked")
+        return result
+
+    monkeypatch.setattr(kb, "unseen_events_for_sub", inject_after_read)
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+    assert adapter.sent == []
+
+    runner._running = True
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+    assert len(adapter.sent) == 1
+    assert "blocked" in adapter.sent[0]["text"].lower()
+
+
 def test_kanban_notifier_rewinds_claim_if_adapter_disconnects(tmp_path, monkeypatch):
     db_path = tmp_path / "adapter-disconnect.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))

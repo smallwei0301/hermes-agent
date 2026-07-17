@@ -261,6 +261,51 @@ def test_idle_notifier_ticks_do_not_grow_writer_ledger(
     assert ledger_after == ledger_before
 
 
+def test_idle_dispatcher_ticks_do_not_grow_writer_ledger(
+    writer_process: tuple[Path, subprocess.Popen[str]],
+) -> None:
+    """Idle lifecycle maintenance must stay on the read-only side of RPC."""
+    db_path, _process = writer_process
+    client = writer.KanbanWriterClient(
+        db_path,
+        board="tour-platform",
+        actor_profile="ava",
+        source="gateway",
+    )
+    task_id = client.mutate(
+        "create_task",
+        {"title": "sticky idle", "created_by": "ava"},
+        request_id="idle-dispatch-task",
+    )
+    assert client.mutate(
+        "_block_task_mutation",
+        {"task_id": task_id, "reason": "operator input required"},
+        request_id="idle-dispatch-block",
+    ) is not None
+
+    with kb.connect(db_path, board="tour-platform") as conn:
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as check:
+            ledger_before = check.execute(
+                "SELECT COUNT(*) FROM kanban_writer_requests"
+            ).fetchone()[0]
+        first = kb.dispatch_once(conn, board="tour-platform")
+        second = kb.dispatch_once(conn, board="tour-platform")
+
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as check:
+        ledger_after = check.execute(
+            "SELECT COUNT(*) FROM kanban_writer_requests"
+        ).fetchone()[0]
+        status = check.execute(
+            "SELECT status FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()[0]
+
+    assert first.promoted == second.promoted == 0
+    assert first.spawned == second.spawned == []
+    assert status == "blocked"
+    assert ledger_after == ledger_before
+
+
 def test_seven_clients_write_sequentially_through_exactly_one_process_pid(
     writer_process: tuple[Path, subprocess.Popen[str]],
 ) -> None:

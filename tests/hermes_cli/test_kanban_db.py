@@ -365,6 +365,42 @@ def test_recompute_ready_fan_in_waits_for_all_parents(kanban_home):
         assert kb.get_task(conn, c).status == "ready"
 
 
+def test_recompute_ready_candidate_prefilter_matches_promotion_contract(kanban_home):
+    with kb.connect() as conn:
+        todo = kb.create_task(conn, title="parentless todo")
+        conn.execute("UPDATE tasks SET status='todo' WHERE id=?", (todo,))
+        conn.commit()
+        assert kb._has_recompute_ready_candidate(conn)
+        assert kb.recompute_ready(conn) == 1
+        assert kb.get_task(conn, todo).status == "ready"
+
+        sticky = kb.create_task(conn, title="sticky blocked")
+        kb.block_task(conn, sticky, reason="operator input required")
+        assert not kb._has_recompute_ready_candidate(conn)
+
+        circuit = kb.create_task(conn, title="recoverable circuit block")
+        conn.execute(
+            "UPDATE tasks SET status='blocked', consecutive_failures=0 WHERE id=?",
+            (circuit,),
+        )
+        conn.commit()
+        assert kb._has_recompute_ready_candidate(conn)
+        assert kb.recompute_ready(conn) == 1
+        assert kb.get_task(conn, circuit).status == "ready"
+
+        exhausted = kb.create_task(conn, title="exhausted circuit block")
+        conn.execute(
+            "UPDATE tasks SET status='blocked', consecutive_failures=2, "
+            "max_retries=1 WHERE id=?",
+            (exhausted,),
+        )
+        parent = kb.create_task(conn, title="unfinished parent")
+        child = kb.create_task(conn, title="waiting child", parents=[parent])
+        conn.execute("UPDATE tasks SET status='todo' WHERE id=?", (child,))
+        conn.commit()
+        assert not kb._has_recompute_ready_candidate(conn)
+
+
 # ---------------------------------------------------------------------------
 # Atomic claim (CAS)
 # ---------------------------------------------------------------------------

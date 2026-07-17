@@ -3802,6 +3802,48 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     return bool(row) and row["kind"] == "blocked"
 
 
+def _has_recompute_ready_candidate(
+    conn: sqlite3.Connection,
+    *,
+    failure_limit: Optional[int] = None,
+) -> bool:
+    """Read-only exact prefilter for :func:`recompute_ready`.
+
+    The dispatcher uses this before crossing the Writer RPC boundary so an
+    idle board does not create a durable no-op request record every tick.
+    Correctness still lives in ``recompute_ready``; a race after this SELECT
+    can only defer promotion to the next tick or produce one harmless no-op.
+    """
+    effective_failure_limit = (
+        DEFAULT_FAILURE_LIMIT if failure_limit is None else int(failure_limit)
+    )
+    row = conn.execute(
+        "SELECT 1 FROM tasks candidate "
+        "WHERE candidate.status IN ('todo', 'blocked') "
+        "AND NOT EXISTS ("
+        "  SELECT 1 FROM task_links link "
+        "  JOIN tasks parent ON parent.id = link.parent_id "
+        "  WHERE link.child_id = candidate.id "
+        "    AND parent.status NOT IN ('done', 'archived')"
+        ") "
+        "AND ("
+        "  candidate.status = 'todo' "
+        "  OR ("
+        "    COALESCE(candidate.consecutive_failures, 0) "
+        "      < COALESCE(candidate.max_retries, ?) "
+        "    AND COALESCE(("
+        "      SELECT event.kind FROM task_events event "
+        "      WHERE event.task_id = candidate.id "
+        "        AND event.kind IN ('blocked', 'unblocked') "
+        "      ORDER BY event.id DESC LIMIT 1"
+        "    ), '') != 'blocked'"
+        "  )"
+        ") LIMIT 1",
+        (effective_failure_limit,),
+    ).fetchone()
+    return row is not None
+
+
 def recompute_ready(
     conn: sqlite3.Connection, failure_limit: int = None,
 ) -> int:
@@ -8312,29 +8354,38 @@ def _dispatch_once_locked(
     reap_worker_zombies()
 
     result = DispatchResult()
-    result.reclaimed = release_stale_claims(conn)
-    result.stale = detect_stale_running(
-        conn, stale_timeout_seconds=stale_timeout_seconds,
-    )
-    result.crashed = detect_crashed_workers(conn)
-    # detect_crashed_workers stashes protocol-violation auto-blocks on
-    # itself so the public list-return stays stable. Pull them into the
-    # DispatchResult here so telemetry / tests see the trip.
-    _crash_auto_blocked = getattr(
-        detect_crashed_workers, "_last_auto_blocked", []
-    )
-    if _crash_auto_blocked:
-        result.auto_blocked.extend(_crash_auto_blocked)
-    # Rate-limited requeues (quota wall, no failure counted) — surface for
-    # telemetry / tests. These tasks went back to ``ready`` and the respawn
-    # guard will defer them until the quota window clears.
-    _crash_rate_limited = getattr(
-        detect_crashed_workers, "_last_rate_limited", []
-    )
-    if _crash_rate_limited:
-        result.rate_limited.extend(_crash_rate_limited)
-    result.timed_out = enforce_max_runtime(conn)
-    result.promoted = recompute_ready(conn, failure_limit=failure_limit)
+    # All stale/crash/runtime maintenance paths operate only on running
+    # attempts. On an idle board, avoid crossing the Writer RPC boundary for
+    # four guaranteed no-ops (and therefore four durable replay-ledger rows).
+    # A task becoming running after this SELECT is handled on the next tick.
+    has_running_attempt = conn.execute(
+        "SELECT 1 FROM tasks WHERE status = 'running' LIMIT 1"
+    ).fetchone() is not None
+    if has_running_attempt:
+        result.reclaimed = release_stale_claims(conn)
+        result.stale = detect_stale_running(
+            conn, stale_timeout_seconds=stale_timeout_seconds,
+        )
+        result.crashed = detect_crashed_workers(conn)
+        # detect_crashed_workers stashes protocol-violation auto-blocks on
+        # itself so the public list-return stays stable. Pull them into the
+        # DispatchResult here so telemetry / tests see the trip.
+        _crash_auto_blocked = getattr(
+            detect_crashed_workers, "_last_auto_blocked", []
+        )
+        if _crash_auto_blocked:
+            result.auto_blocked.extend(_crash_auto_blocked)
+        # Rate-limited requeues (quota wall, no failure counted) — surface for
+        # telemetry / tests. These tasks went back to ``ready`` and the respawn
+        # guard will defer them until the quota window clears.
+        _crash_rate_limited = getattr(
+            detect_crashed_workers, "_last_rate_limited", []
+        )
+        if _crash_rate_limited:
+            result.rate_limited.extend(_crash_rate_limited)
+        result.timed_out = enforce_max_runtime(conn)
+    if _has_recompute_ready_candidate(conn, failure_limit=failure_limit):
+        result.promoted = recompute_ready(conn, failure_limit=failure_limit)
 
     # Count tasks already running so max_spawn enforces concurrency rather
     # than a per-tick spawn budget. See the docstring above for the full

@@ -1349,6 +1349,13 @@ def _cmd_create(args: argparse.Namespace) -> int:
             initial_status=getattr(args, "initial_status", "running"),
         )
         task = kb.get_task(conn, task_id)
+    if task is None:
+        print(
+            f"kanban: writer acknowledged task {task_id!r}, but canonical readback "
+            "did not find it; refusing success (possible SQLite sidecar generation drift)",
+            file=sys.stderr,
+        )
+        return 2
     if getattr(args, "json", False):
         print(json.dumps(_task_to_dict(task), indent=2, ensure_ascii=False))
     else:

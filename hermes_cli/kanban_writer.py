@@ -89,6 +89,10 @@ class WriterUnavailableError(WriterError):
     """Writer readiness, endpoint, or private credentials are unavailable."""
 
 
+class WriterSidecarGenerationError(WriterUnavailableError):
+    """The Writer's open SQLite WAL/SHM generation no longer owns its paths."""
+
+
 class WriterAuthenticationError(WriterError):
     """The local peer or authentication token was rejected."""
 
@@ -1007,9 +1011,60 @@ class KanbanWriterService:
         self._owner_handle: Any | None = None
         self._owner_lock_acquired = False
         self._owner_lease: _WriterOwnerLease | None = None
+        self._sidecar_generation: tuple[tuple[int, int], tuple[int, int]] | None = None
 
     def stop(self) -> None:
         self._stopping.set()
+
+    def _read_sidecar_generation(self) -> tuple[tuple[int, int], tuple[int, int]]:
+        generation: list[tuple[int, int]] = []
+        for suffix in ("-wal", "-shm"):
+            path = Path(f"{self.db_path}{suffix}")
+            try:
+                metadata = path.stat()
+            except OSError as exc:
+                raise WriterSidecarGenerationError(
+                    f"SQLite sidecar generation is unavailable: {path}"
+                ) from exc
+            if not stat.S_ISREG(metadata.st_mode):
+                raise WriterSidecarGenerationError(
+                    f"SQLite sidecar generation is unsafe: {path}"
+                )
+            generation.append((metadata.st_dev, metadata.st_ino))
+        return generation[0], generation[1]
+
+    def _require_sidecar_generation(self) -> None:
+        expected = self._sidecar_generation
+        try:
+            current = self._read_sidecar_generation()
+        except WriterUnavailableError:
+            self._stopping.set()
+            raise
+        if expected is None or current != expected:
+            self._stopping.set()
+            raise WriterSidecarGenerationError(
+                "SQLite sidecar generation changed; refusing mutation acknowledgement"
+            )
+
+    def _checkpoint_before_ack(self, conn: sqlite3.Connection) -> None:
+        self._require_sidecar_generation()
+        try:
+            checkpoint = conn.execute("PRAGMA wal_checkpoint(FULL)").fetchone()
+        except sqlite3.Error as exc:
+            self._stopping.set()
+            raise WriterUnavailableError(
+                "SQLite WAL checkpoint failed before mutation acknowledgement"
+            ) from exc
+        if (
+            checkpoint is None
+            or len(checkpoint) != 3
+            or int(checkpoint[0]) != 0
+            or int(checkpoint[1]) != int(checkpoint[2])
+        ):
+            raise WriterUnavailableError(
+                "SQLite WAL checkpoint was incomplete; refusing mutation acknowledgement"
+            )
+        self._require_sidecar_generation()
 
     def _execute(
         self,
@@ -1018,6 +1073,7 @@ class KanbanWriterService:
         peer_credentials: PeerCredentials | None,
     ) -> Any:
         _validate_requirement(self.db_path)
+        self._require_sidecar_generation()
         operation = request["operation"]
         if operation not in RPC_MUTATIONS:
             raise WriterProtocolError(f"operation is not registered: {operation}")
@@ -1098,6 +1154,7 @@ class KanbanWriterService:
                     int(time.time()),
                 ),
             )
+            self._require_sidecar_generation()
             return result
 
     def _handle_peer(
@@ -1123,6 +1180,7 @@ class KanbanWriterService:
             if not hmac.compare_digest(supplied, token):
                 raise WriterAuthenticationError("writer authentication rejected")
             result = self._execute(conn, request, peer_credentials)
+            self._checkpoint_before_ack(conn)
             send_frame(
                 peer,
                 {"request_id": request_id, "ok": True, "result": encode_value(result)},
@@ -1159,6 +1217,7 @@ class KanbanWriterService:
             with _service_writer_owner(self, owner_handle):
                 active_conn = kb.connect(self.db_path)
                 conn = active_conn
+                self._sidecar_generation = self._read_sidecar_generation()
                 token = secrets.token_urlsafe(48)
                 token_path = writer_token_path(self.db_path)
                 _validate_replaceable_private_artifact(token_path, label="token")
@@ -1224,6 +1283,7 @@ class KanbanWriterService:
             self._owner_lock_acquired = False
             self._owner_handle = None
             self._owner_lease = None
+            self._sidecar_generation = None
             owner_handle.close()
 
 
@@ -1331,6 +1391,7 @@ class KanbanWriterClient:
                         "WriterAuthenticationError": WriterAuthenticationError,
                         "WriterProtocolError": WriterProtocolError,
                         "WriterUnavailableError": WriterUnavailableError,
+                        "WriterSidecarGenerationError": WriterSidecarGenerationError,
                         "WriterHandoffError": WriterHandoffError,
                     }
                     raise errors.get(error_type, WriterProtocolError)(message)
@@ -1339,7 +1400,11 @@ class KanbanWriterClient:
                 if response["request_id"] != stable_request_id:
                     raise WriterProtocolError("writer response request_id mismatch")
                 return decode_value(response["result"])
-            except (WriterAuthenticationError, WriterProtocolError):
+            except (
+                WriterAuthenticationError,
+                WriterProtocolError,
+                WriterSidecarGenerationError,
+            ):
                 raise
             except (OSError, TimeoutError, WriterUnavailableError) as exc:
                 last_error = exc

@@ -3564,6 +3564,23 @@ def _make_create_ns(**overrides):
     return ns
 
 
+def test_cli_create_fails_closed_when_canonical_readback_is_missing(
+    kanban_home, monkeypatch, capsys
+):
+    from hermes_cli import kanban as kb_cli
+
+    monkeypatch.setattr(kb_cli.kb, "create_task", lambda *_args, **_kwargs: "t_ack")
+    monkeypatch.setattr(kb_cli.kb, "get_task", lambda *_args, **_kwargs: None)
+
+    rc = kb_cli._cmd_create(_make_create_ns(title="missing-readback"))
+
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "t_ack" in captured.err
+    assert "canonical readback" in captured.err
+
+
 def test_cli_create_warns_when_no_gateway(kanban_home, monkeypatch, capsys):
     """ready+assigned task + no gateway -> warning on stderr."""
     from hermes_cli import kanban as kb_cli

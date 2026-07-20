@@ -190,6 +190,79 @@ def test_real_module_process_accepts_authenticated_attributed_envelope(
         )
 
 
+def test_writer_rejects_mutation_after_sqlite_sidecar_generation_is_replaced(
+    writer_process: tuple[Path, subprocess.Popen[str]],
+) -> None:
+    db_path, _process = writer_process
+    wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
+    original = (wal_path.stat().st_ino, shm_path.stat().st_ino)
+
+    wal_path.unlink()
+    shm_path.unlink()
+    wal_path.touch(mode=0o600)
+    shm_path.touch(mode=0o600)
+    assert (wal_path.stat().st_ino, shm_path.stat().st_ino) != original
+
+    client = writer.KanbanWriterClient(
+        db_path,
+        board="tour-platform",
+        actor_profile="ava",
+        source="generation-fence-test",
+    )
+    try:
+        with pytest.raises(
+            writer.WriterUnavailableError,
+            match="sidecar generation",
+        ):
+            client.mutate(
+                "create_task",
+                {"title": "must not be acknowledged"},
+                request_id="sidecar-generation-replaced",
+            )
+    finally:
+        wal_path.unlink(missing_ok=True)
+        shm_path.unlink(missing_ok=True)
+
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        assert conn.execute(
+            "SELECT 1 FROM tasks WHERE title='must not be acknowledged'"
+        ).fetchone() is None
+        assert conn.execute(
+            "SELECT 1 FROM kanban_writer_requests WHERE request_id=?",
+            ("sidecar-generation-replaced",),
+        ).fetchone() is None
+
+    assert _process.wait(timeout=5) == 0
+
+
+def test_acknowledged_mutation_is_checkpointed_to_base_before_response(
+    writer_process: tuple[Path, subprocess.Popen[str]],
+) -> None:
+    db_path, _process = writer_process
+    client = writer.KanbanWriterClient(
+        db_path,
+        board="tour-platform",
+        actor_profile="ava",
+        source="checkpoint-before-ack-test",
+    )
+
+    task_id = client.mutate(
+        "create_task",
+        {"title": "durable before ack"},
+        request_id="checkpoint-before-ack",
+    )
+
+    with sqlite3.connect(f"file:{db_path}?immutable=1", uri=True) as base_only:
+        assert base_only.execute(
+            "SELECT id FROM tasks WHERE id=?", (task_id,)
+        ).fetchone() == (task_id,)
+        assert base_only.execute(
+            "SELECT request_id FROM kanban_writer_requests WHERE request_id=?",
+            ("checkpoint-before-ack",),
+        ).fetchone() == ("checkpoint-before-ack",)
+
+
 def test_idle_notifier_ticks_do_not_grow_writer_ledger(
     writer_process: tuple[Path, subprocess.Popen[str]],
     monkeypatch: pytest.MonkeyPatch,

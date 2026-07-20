@@ -52,6 +52,7 @@ MAX_COLLECTION_ITEMS = 10_000
 MAX_STRING_CHARS = 256 * 1024
 SERVER_PEER_TIMEOUT_SECONDS = 1.0
 CLIENT_RPC_TIMEOUT_SECONDS = 5.0
+STALE_SIDECAR_EXIT_CODE = 70
 
 REQUEST_FIELDS = frozenset(
     {
@@ -1012,6 +1013,7 @@ class KanbanWriterService:
         self._owner_lock_acquired = False
         self._owner_lease: _WriterOwnerLease | None = None
         self._sidecar_generation: tuple[tuple[int, int], tuple[int, int]] | None = None
+        self._sidecar_generation_lost = False
 
     def stop(self) -> None:
         self._stopping.set()
@@ -1033,15 +1035,50 @@ class KanbanWriterService:
             generation.append((metadata.st_dev, metadata.st_ino))
         return generation[0], generation[1]
 
+    def _mark_sidecar_generation_lost(self) -> None:
+        self._sidecar_generation_lost = True
+        self._stopping.set()
+
+    def _capture_sidecar_generation(
+        self,
+    ) -> tuple[tuple[int, int], tuple[int, int]]:
+        try:
+            generation = self._read_sidecar_generation()
+        except WriterSidecarGenerationError:
+            self._mark_sidecar_generation_lost()
+            raise
+        if sys.platform == "linux":
+            opened: set[tuple[int, int]] = set()
+            try:
+                descriptors = tuple(Path("/proc/self/fd").iterdir())
+            except OSError as exc:
+                self._mark_sidecar_generation_lost()
+                raise WriterSidecarGenerationError(
+                    "cannot verify SQLite sidecar FDs held by the Writer process"
+                ) from exc
+            for descriptor in descriptors:
+                try:
+                    metadata = descriptor.stat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(metadata.st_mode):
+                    opened.add((metadata.st_dev, metadata.st_ino))
+            if any(identity not in opened for identity in generation):
+                self._mark_sidecar_generation_lost()
+                raise WriterSidecarGenerationError(
+                    "SQLite sidecar generation pathname is not held by the Writer process"
+                )
+        return generation
+
     def _require_sidecar_generation(self) -> None:
         expected = self._sidecar_generation
         try:
-            current = self._read_sidecar_generation()
+            current = self._capture_sidecar_generation()
         except WriterUnavailableError:
-            self._stopping.set()
+            self._mark_sidecar_generation_lost()
             raise
         if expected is None or current != expected:
-            self._stopping.set()
+            self._mark_sidecar_generation_lost()
             raise WriterSidecarGenerationError(
                 "SQLite sidecar generation changed; refusing mutation acknowledgement"
             )
@@ -1051,7 +1088,7 @@ class KanbanWriterService:
         try:
             checkpoint = conn.execute("PRAGMA wal_checkpoint(FULL)").fetchone()
         except sqlite3.Error as exc:
-            self._stopping.set()
+            self._mark_sidecar_generation_lost()
             raise WriterUnavailableError(
                 "SQLite WAL checkpoint failed before mutation acknowledgement"
             ) from exc
@@ -1217,7 +1254,7 @@ class KanbanWriterService:
             with _service_writer_owner(self, owner_handle):
                 active_conn = kb.connect(self.db_path)
                 conn = active_conn
-                self._sidecar_generation = self._read_sidecar_generation()
+                self._sidecar_generation = self._capture_sidecar_generation()
                 token = secrets.token_urlsafe(48)
                 token_path = writer_token_path(self.db_path)
                 _validate_replaceable_private_artifact(token_path, label="token")
@@ -1271,7 +1308,8 @@ class KanbanWriterService:
                     with peer:
                         self._handle_peer(peer, active_conn, token)
         finally:
-            if conn is not None:
+            unsafe_sidecar_generation = self._sidecar_generation_lost
+            if conn is not None and not unsafe_sidecar_generation:
                 with contextlib.suppress(sqlite3.Error):
                     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 conn.close()
@@ -1285,6 +1323,14 @@ class KanbanWriterService:
             self._owner_lease = None
             self._sidecar_generation = None
             owner_handle.close()
+            if unsafe_sidecar_generation:
+                with contextlib.suppress(OSError):
+                    os.write(
+                        2,
+                        b"kanban writer: fatal SQLite sidecar generation loss; "
+                        b"exiting without SQLite close/checkpoint\n",
+                    )
+                os._exit(STALE_SIDECAR_EXIT_CODE)
 
 
 class KanbanWriterClient:

@@ -233,7 +233,53 @@ def test_writer_rejects_mutation_after_sqlite_sidecar_generation_is_replaced(
             ("sidecar-generation-replaced",),
         ).fetchone() is None
 
-    assert _process.wait(timeout=5) == 0
+    assert _process.wait(timeout=5) == 70
+
+    replacement = _spawn_writer(db_path)
+    try:
+        _wait_until_ready(replacement, db_path)
+        replacement_client = writer.KanbanWriterClient(
+            db_path,
+            board="tour-platform",
+            actor_profile="ava",
+            source="generation-fence-restart-test",
+        )
+        recovered_task_id = replacement_client.mutate(
+            "create_task",
+            {"title": "fresh generation accepted"},
+            request_id="fresh-generation-after-fatal-exit",
+        )
+        assert recovered_task_id
+    finally:
+        _stop_writer(replacement)
+
+
+def test_capture_rejects_sidecar_paths_not_held_by_the_writer_process(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "capture-race.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        conn.execute("CREATE TABLE capture_race (id INTEGER PRIMARY KEY)")
+        conn.commit()
+        wal_path = Path(f"{db_path}-wal")
+        shm_path = Path(f"{db_path}-shm")
+        wal_path.unlink()
+        shm_path.unlink()
+        wal_path.touch(mode=0o600)
+        shm_path.touch(mode=0o600)
+
+        service = writer.KanbanWriterService(db_path, board="tour-platform")
+        with pytest.raises(
+            writer.WriterSidecarGenerationError,
+            match="not held by the Writer process",
+        ):
+            service._capture_sidecar_generation()
+    finally:
+        wal_path.unlink(missing_ok=True)
+        shm_path.unlink(missing_ok=True)
+        conn.close()
 
 
 def test_acknowledged_mutation_is_checkpointed_to_base_before_response(

@@ -10,9 +10,13 @@ from hermes_cli import kanban_db as kb
 class RecordingAdapter:
     def __init__(self):
         self.sent = []
+        self.handled = []
 
     async def send(self, chat_id, text, metadata=None):
         self.sent.append({"chat_id": chat_id, "text": text, "metadata": metadata or {}})
+
+    async def handle_message(self, event):
+        self.handled.append(event)
 
 
 class DisconnectedAdapters(dict):
@@ -137,6 +141,50 @@ def test_kanban_notifier_idle_subscription_does_not_claim(tmp_path, monkeypatch)
 
     assert adapter.sent == []
     assert claim_calls == 0
+
+
+def test_cli_created_terminal_event_wakes_subscribed_dm_without_session_id(
+    tmp_path,
+    monkeypatch,
+):
+    """CLI-created cards still wake the subscribed controller session."""
+
+    db_path = tmp_path / "cli-created-wake.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    kb.init_db()
+
+    conn = kb.connect()
+    try:
+        task_id = kb.create_task(conn, title="CLI-created wake", assignee="worker")
+        task = kb.get_task(conn, task_id)
+        assert task is not None and task.session_id is None
+        kb.add_notify_sub(
+            conn,
+            task_id=task_id,
+            platform="telegram",
+            chat_id="1194327110",
+            notifier_profile="ava",
+        )
+        kb.block_task(conn, task_id, reason="needs controller routing")
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    runner._kanban_notifier_profile = "ava"
+    runner._profile_adapters = {"ava": {Platform.TELEGRAM: adapter}}
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert len(adapter.sent) == 1
+    assert len(adapter.handled) == 1
+    wake = adapter.handled[0]
+    assert wake.internal is True
+    assert wake.source.chat_type == "dm"
+    assert wake.source.chat_id == "1194327110"
+    assert wake.source.user_id == "1194327110"
+    assert task_id in wake.text
 
 
 def test_kanban_notifier_event_after_empty_prefilter_arrives_next_tick(

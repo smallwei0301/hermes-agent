@@ -26,6 +26,25 @@ from agent.i18n import t
 logger = logging.getLogger("gateway.run")
 
 
+def _infer_notify_chat_type(platform: Any, sub: dict[str, Any]) -> str:
+    """Infer a subscription's creator session shape without stored chat_type."""
+
+    if sub.get("thread_id"):
+        return "group"
+    platform_name = getattr(platform, "value", str(platform)).lower()
+    chat_id = str(sub.get("chat_id") or "").strip()
+    user_id = str(sub.get("user_id") or "").strip()
+    if platform_name == "telegram":
+        if user_id and user_id == chat_id:
+            return "dm"
+        try:
+            if int(chat_id) > 0:
+                return "dm"
+        except (TypeError, ValueError):
+            pass
+    return "group"
+
+
 def _resolve_auto_decompose_settings(
     load_config: Callable[[], Any],
 ) -> "tuple[bool, int]":
@@ -570,63 +589,53 @@ class GatewayKanbanWatchersMixin:
                         _wake_kinds = {ev.kind for ev in d["events"] if ev.kind in _WAKE_KINDS}
                         if _wake_kinds:
                             try:
-                                _session_key = getattr(task, "session_id", None) or ""
-                                if _session_key:
-                                    _title = (task.title if task else sub["task_id"])[:120]
-                                    _assignee = task.assignee if task else ""
-                                    _parts = []
-                                    if "completed" in _wake_kinds: _parts.append(t("gateway.kanban.wake.completed"))
-                                    if "gave_up" in _wake_kinds: _parts.append(t("gateway.kanban.wake.gave_up"))
-                                    if "crashed" in _wake_kinds: _parts.append(t("gateway.kanban.wake.crashed"))
-                                    if "timed_out" in _wake_kinds: _parts.append(t("gateway.kanban.wake.timed_out"))
-                                    if "blocked" in _wake_kinds: _parts.append(t("gateway.kanban.wake.blocked"))
-                                    _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
-                                    _synth = t(
-                                        "gateway.kanban.wake.message",
-                                        task_id=sub["task_id"],
-                                        status=_status,
-                                        title=_title,
-                                        assignee=_assignee,
-                                        board=board_slug,
-                                    )
-                                    from gateway.session import SessionSource
-                                    from gateway.platforms.base import MessageEvent, MessageType
-                                    # KNOWN LIMITATION (tracked follow-up): the
-                                    # subscription row does not persist the
-                                    # creator's chat_type, and it is not carried
-                                    # on the session-context bridge, so we cannot
-                                    # faithfully reconstruct the creator's real
-                                    # session key here. build_session_key() keys
-                                    # DMs (":dm:<chat_id>") on a wholly different
-                                    # shape from group/thread, so any hardcoded
-                                    # value mis-routes some creators. "group" is
-                                    # the least-surprising default for the
-                                    # dashboard/group flows this wake primarily
-                                    # serves; DM-originated creators are handled
-                                    # by the follow-up that stamps + persists
-                                    # chat_type end-to-end. handle_message()
-                                    # get_or_create_session's the target, so a
-                                    # mismatch degrades to "wake lands in a fresh
-                                    # group session" — never an exception.
-                                    _source = SessionSource(
-                                        platform=plat,
-                                        chat_id=sub["chat_id"],
-                                        chat_type="group",
-                                        thread_id=sub.get("thread_id") or None,
-                                        user_id=sub.get("user_id"),
-                                        profile=sub_profile or None,
-                                    )
-                                    _synth_event = MessageEvent(
-                                        text=_synth,
-                                        message_type=MessageType.TEXT,
-                                        source=_source,
-                                        internal=True,
-                                    )
-                                    await adapter.handle_message(_synth_event)
-                                    logger.info(
-                                        "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
-                                        sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,
-                                    )
+                                # The subscription already carries the routing boundary
+                                # used below. ``task.session_id`` is intentionally not a
+                                # gate: CLI/dashboard cards normally leave it NULL, and
+                                # the former truthiness check silently suppressed every
+                                # controller wake although the value was never used.
+                                _title = (task.title if task else sub["task_id"])[:120]
+                                _assignee = task.assignee if task else ""
+                                _parts = []
+                                if "completed" in _wake_kinds: _parts.append(t("gateway.kanban.wake.completed"))
+                                if "gave_up" in _wake_kinds: _parts.append(t("gateway.kanban.wake.gave_up"))
+                                if "crashed" in _wake_kinds: _parts.append(t("gateway.kanban.wake.crashed"))
+                                if "timed_out" in _wake_kinds: _parts.append(t("gateway.kanban.wake.timed_out"))
+                                if "blocked" in _wake_kinds: _parts.append(t("gateway.kanban.wake.blocked"))
+                                _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
+                                _synth = t(
+                                    "gateway.kanban.wake.message",
+                                    task_id=sub["task_id"],
+                                    status=_status,
+                                    title=_title,
+                                    assignee=_assignee,
+                                    board=board_slug,
+                                )
+                                from gateway.session import SessionSource
+                                from gateway.platforms.base import MessageEvent, MessageType
+                                _chat_type = _infer_notify_chat_type(plat, sub)
+                                _user_id = sub.get("user_id")
+                                if not _user_id and _chat_type == "dm":
+                                    _user_id = sub["chat_id"]
+                                _source = SessionSource(
+                                    platform=plat,
+                                    chat_id=sub["chat_id"],
+                                    chat_type=_chat_type,
+                                    thread_id=sub.get("thread_id") or None,
+                                    user_id=_user_id,
+                                    profile=sub_profile or None,
+                                )
+                                _synth_event = MessageEvent(
+                                    text=_synth,
+                                    message_type=MessageType.TEXT,
+                                    source=_source,
+                                    internal=True,
+                                )
+                                await adapter.handle_message(_synth_event)
+                                logger.info(
+                                    "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
+                                    sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,
+                                )
                             except Exception as _wk_err:
                                 # Best-effort: the notification itself already
                                 # delivered and the cursor has advanced, so a

@@ -15,8 +15,16 @@ def all_assignees_spawnable(monkeypatch):
     those tasks into ``skipped_nonspawnable`` instead of spawning, which
     would break tests that assert spawn behavior.
     """
+    from hermes_cli import kanban_db as kb
     from hermes_cli import profiles
+
     monkeypatch.setattr(profiles, "profile_exists", lambda name: True)
+    # Dispatcher tests return synthetic PIDs that intentionally do not exist
+    # in /proc. Production remains fail-closed; only this synthetic spawn
+    # fixture supplies a deterministic process-start identity.
+    monkeypatch.setattr(
+        kb, "_read_proc_starttime_ticks", lambda pid: int(pid) * 10 + 1
+    )
 
 
 @pytest.fixture(autouse=True)

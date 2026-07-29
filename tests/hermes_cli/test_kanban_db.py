@@ -438,7 +438,7 @@ def test_stale_claim_reclaimed(kanban_home, monkeypatch):
         def _signal(_pid, sig):
             killed.append(sig)
 
-        kb._set_worker_pid(conn, t, 12345)
+        kb._set_worker_pid(conn, t, 12345, starttime_ticks=123451)
         # Rewind claim_expires so it looks stale.
         conn.execute(
             "UPDATE tasks SET claim_expires = ? WHERE id = ?",
@@ -467,7 +467,7 @@ def test_stale_claim_with_live_pid_extends_instead_of_reclaiming(
         t = kb.create_task(conn, title="x", assignee="a")
         host = _kb._claimer_id().split(":", 1)[0]
         kb.claim_task(conn, t, claimer=f"{host}:worker")
-        kb._set_worker_pid(conn, t, 12345)
+        kb._set_worker_pid(conn, t, 12345, starttime_ticks=123451)
 
         old_expires = int(time.time()) - 60
         conn.execute(
@@ -507,7 +507,7 @@ def test_stale_claim_with_live_pid_uses_env_ttl_override(
         t = kb.create_task(conn, title="x", assignee="a")
         host = _kb._claimer_id().split(":", 1)[0]
         kb.claim_task(conn, t, claimer=f"{host}:worker")
-        kb._set_worker_pid(conn, t, 12345)
+        kb._set_worker_pid(conn, t, 12345, starttime_ticks=123451)
         conn.execute(
             "UPDATE tasks SET claim_expires = ? WHERE id = ?",
             (int(time.time()) - 60, t),
@@ -539,7 +539,7 @@ def test_stale_claim_deferred_when_live_worker_survives_termination(
         t = kb.create_task(conn, title="x", assignee="a")
         host = _kb._claimer_id().split(":", 1)[0]
         kb.claim_task(conn, t, claimer=f"{host}:worker")
-        kb._set_worker_pid(conn, t, 12345)
+        kb._set_worker_pid(conn, t, 12345, starttime_ticks=123451)
 
         old_expires = int(time.time()) - 60
         # Heartbeat stale by > 1h so the live-pid EXTEND branch is skipped and
@@ -590,7 +590,7 @@ def test_stale_claim_reclaimed_when_termination_succeeds(
         t = kb.create_task(conn, title="x", assignee="a")
         host = _kb._claimer_id().split(":", 1)[0]
         kb.claim_task(conn, t, claimer=f"{host}:worker")
-        kb._set_worker_pid(conn, t, 12345)
+        kb._set_worker_pid(conn, t, 12345, starttime_ticks=123451)
         conn.execute(
             "UPDATE tasks SET claim_expires = ?, last_heartbeat_at = ? "
             "WHERE id = ?",
@@ -624,7 +624,7 @@ def test_stale_claim_released_when_worker_not_host_local(
         t = kb.create_task(conn, title="x", assignee="a")
         host = _kb._claimer_id().split(":", 1)[0]
         kb.claim_task(conn, t, claimer=f"{host}:worker")
-        kb._set_worker_pid(conn, t, 12345)
+        kb._set_worker_pid(conn, t, 12345, starttime_ticks=123451)
         conn.execute(
             "UPDATE tasks SET claim_expires = ?, last_heartbeat_at = ? "
             "WHERE id = ?",
@@ -702,7 +702,7 @@ def test_stale_claim_reclaim_event_records_diagnostic_payload(
         t = kb.create_task(conn, title="x", assignee="a")
         host = _kb._claimer_id().split(":", 1)[0]
         kb.claim_task(conn, t, claimer=f"{host}:worker")
-        kb._set_worker_pid(conn, t, 12345)
+        kb._set_worker_pid(conn, t, 12345, starttime_ticks=123451)
         old_expires = int(time.time()) - 3600
         hb_at = int(time.time()) - 1800
         conn.execute(

@@ -1236,9 +1236,12 @@ def test_spawn_failure_circuit_breaker_emits_gave_up(kanban_home, all_assignees_
         conn.close()
 
 
-def test_spawned_event_emitted_with_pid(kanban_home, all_assignees_spawnable):
-    """Successful spawn must append a ``spawned`` event with the pid in
-    the payload so humans tailing events see pid tracking."""
+def test_spawned_event_emitted_with_pid(
+    kanban_home, all_assignees_spawnable, monkeypatch
+):
+    """Successful spawn records the pid and immutable starttime identity."""
+    monkeypatch.setattr(kb, "_read_proc_starttime_ticks", lambda pid: 123456)
+
     def _spawn_returns_pid(task, ws):
         return 98765
     conn = kb.connect()
@@ -1248,7 +1251,10 @@ def test_spawned_event_emitted_with_pid(kanban_home, all_assignees_spawnable):
         events = kb.list_events(conn, tid)
         spawned = [e for e in events if e.kind == "spawned"]
         assert len(spawned) == 1
-        assert spawned[0].payload == {"pid": 98765}
+        assert spawned[0].payload == {
+            "pid": 98765,
+            "starttime_ticks": 123456,
+        }
     finally:
         conn.close()
 
@@ -1515,7 +1521,7 @@ def test_multiple_attempts_preserved_as_runs(kanban_home):
 
         # Attempt 2: claim then crash (simulated: pid dead).
         kb.claim_task(conn, tid)
-        kb._set_worker_pid(conn, tid, 98765)
+        kb._set_worker_pid(conn, tid, 98765, starttime_ticks=987651)
         original_alive = _kb._pid_alive
         _kb._pid_alive = lambda pid: False
         try:
@@ -1546,7 +1552,7 @@ def test_stale_run_cannot_complete_new_attempt(kanban_home, monkeypatch):
 
         kb.claim_task(conn, tid)
         run1 = kb.latest_run(conn, tid)
-        kb._set_worker_pid(conn, tid, 98765)
+        kb._set_worker_pid(conn, tid, 98765, starttime_ticks=987651)
         monkeypatch.setattr(_kb, "_pid_alive", lambda pid: False)
         assert kb.detect_crashed_workers(conn) == [tid]
 
@@ -1587,7 +1593,7 @@ def test_stale_run_cannot_block_or_heartbeat_new_attempt(kanban_home, monkeypatc
 
         kb.claim_task(conn, tid)
         run1 = kb.latest_run(conn, tid)
-        kb._set_worker_pid(conn, tid, 98765)
+        kb._set_worker_pid(conn, tid, 98765, starttime_ticks=987651)
         monkeypatch.setattr(_kb, "_pid_alive", lambda pid: False)
         assert kb.detect_crashed_workers(conn) == [tid]
 
@@ -4410,7 +4416,7 @@ def test_detect_crashed_workers_increments_counter(kanban_home):
     try:
         tid = kb.create_task(conn, title="crashy", assignee="worker")
         kb.claim_task(conn, tid)
-        kb._set_worker_pid(conn, tid, 99999)  # fake pid — not alive
+        kb._set_worker_pid(conn, tid, 99999, starttime_ticks=999991)  # fake pid
 
         kb.detect_crashed_workers(conn)
 
@@ -4436,7 +4442,9 @@ def _drive_worker_exit(conn, tid, fake_pid, raw_status):
     host_prefix = _kb._claimer_id().split(":", 1)[0]
     claimed = _kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock")
     assert claimed is not None, "task was not claimable for the next attempt"
-    _kb._set_worker_pid(conn, tid, fake_pid)
+    _kb._set_worker_pid(
+        conn, tid, fake_pid, starttime_ticks=fake_pid * 10 + 1
+    )
     _kb._record_worker_exit(fake_pid, raw_status)
     original_alive = _kb._pid_alive
     _kb._pid_alive = lambda p: False
@@ -4681,7 +4689,9 @@ def test_detect_crashed_workers_nonzero_exit_uses_default_limit(kanban_home):
         host_prefix = _kb._claimer_id().split(":", 1)[0]
         kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock")
         fake_pid = 999997
-        kb._set_worker_pid(conn, tid, fake_pid)
+        kb._set_worker_pid(
+            conn, tid, fake_pid, starttime_ticks=fake_pid * 10 + 1
+        )
 
         # W_EXITCODE(1, 0) == 256 — WIFEXITED True, WEXITSTATUS == 1.
         _kb._record_worker_exit(fake_pid, 256)
@@ -4752,7 +4762,7 @@ def test_dispatch_once_integrates_stale_detection(kanban_home, monkeypatch):
     with kb.connect() as conn:
         t = kb.create_task(conn, title="stale-dispatch", assignee="worker")
         kb.claim_task(conn, t)
-        kb._set_worker_pid(conn, t, 99999)  # fake PID — avoid killing test
+        kb._set_worker_pid(conn, t, 99999, starttime_ticks=999991)  # fake PID
 
         five_hours_ago = int(time.time()) - (5 * 3600)
         with kb.write_txn(conn):

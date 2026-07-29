@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -172,6 +173,405 @@ def worker_env(monkeypatch, tmp_path):
         conn.close()
     monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
     return tid
+
+
+@pytest.fixture
+def terminal_worker_env(monkeypatch, worker_env):
+    """Worker fixture with the run/process identity real dispatchers provide."""
+    from hermes_cli import kanban_db as kb
+
+    conn = kb.connect()
+    try:
+        task = kb.get_task(conn, worker_env)
+        assert task is not None and task.current_run_id is not None
+        run_id = int(task.current_run_id)
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET worker_pid = 8101, worker_starttime_ticks = 10101 "
+                "WHERE id = ?",
+                (worker_env,),
+            )
+            conn.execute(
+                "UPDATE task_runs SET worker_pid = 8101, worker_starttime_ticks = 10101 "
+                "WHERE id = ?",
+                (run_id,),
+            )
+    finally:
+        conn.close()
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    return worker_env, run_id
+
+
+def test_complete_worker_requests_terminal_intent_without_closing_run(
+    terminal_worker_env,
+):
+    task_id, run_id = terminal_worker_env
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    out = json.loads(kt._handle_complete({"summary": "done"}))
+    assert out["ok"] is True
+    assert out["terminal_intent"] is True
+    assert out["run_id"] == run_id
+
+    conn = kb.connect()
+    try:
+        task = kb.get_task(conn, task_id)
+        intent = kb.get_terminal_intent(conn, task_id, run_id)
+        run = kb.latest_run(conn, task_id)
+    finally:
+        conn.close()
+    assert task is not None and task.status == "running"
+    assert run is not None and run.status == "running"
+    assert intent is not None and intent.state == "pending"
+    assert intent.outcome == "completed"
+
+
+def test_block_worker_requests_terminal_intent_without_closing_run(
+    terminal_worker_env,
+):
+    task_id, run_id = terminal_worker_env
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    out = json.loads(
+        kt._handle_block({"reason": "need input", "kind": "needs_input"})
+    )
+    assert out["ok"] is True
+    assert out["terminal_intent"] is True
+    assert out["run_id"] == run_id
+
+    conn = kb.connect()
+    try:
+        task = kb.get_task(conn, task_id)
+        intent = kb.get_terminal_intent(conn, task_id, run_id)
+        run = kb.latest_run(conn, task_id)
+    finally:
+        conn.close()
+    assert task is not None and task.status == "running"
+    assert run is not None and run.status == "running"
+    assert intent is not None and intent.state == "pending"
+    assert intent.outcome == "blocked"
+
+
+@pytest.mark.parametrize(
+    ("handler_name", "args"),
+    [
+        ("_handle_complete", {"summary": "done"}),
+        ("_handle_block", {"reason": "blocked", "kind": "needs_input"}),
+    ],
+)
+def test_terminal_worker_refuses_handoff_with_active_background_process(
+    terminal_worker_env,
+    monkeypatch,
+    handler_name,
+    args,
+):
+    task_id, run_id = terminal_worker_env
+    from tools import kanban_tools as kt
+    from tools.process_registry import process_registry
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setattr(
+        process_registry,
+        "has_active_processes",
+        lambda candidate: candidate == task_id,
+    )
+    out = json.loads(getattr(kt, handler_name)(args, session_id="session-1"))
+
+    conn = kb.connect()
+    try:
+        intent = kb.get_terminal_intent(conn, task_id, run_id)
+        task = kb.get_task(conn, task_id)
+    finally:
+        conn.close()
+    assert out.get("ok") is not True
+    assert "background" in out["error"].lower()
+    assert intent is None
+    assert task is not None and task.status == "running"
+
+
+def test_terminal_background_process_must_end_before_worker_handoff(
+    terminal_worker_env,
+):
+    task_id, run_id = terminal_worker_env
+    from tools import kanban_tools as kt
+    from tools.process_registry import process_registry
+    from tools.terminal_tool import terminal_tool
+    from hermes_cli import kanban_db as kb
+
+    started = json.loads(
+        terminal_tool(
+            "exec sleep 30",
+            background=True,
+            task_id="worker-session",
+            timeout=60,
+        )
+    )
+    session_id = started.get("session_id")
+    assert session_id
+    try:
+        session = process_registry.get(session_id)
+        assert session is not None and session.task_id == task_id
+        blocked = json.loads(
+            kt._handle_complete({"summary": "done"}, session_id="session-1")
+        )
+        assert blocked.get("ok") is not True
+        assert "background" in blocked["error"].lower()
+        assert process_registry.kill_process(session_id)["status"] in {
+            "killed",
+            "already_exited",
+        }
+        assert process_registry.has_active_processes(task_id) is False
+        accepted = json.loads(
+            kt._handle_complete({"summary": "done"}, session_id="session-1")
+        )
+        assert accepted["ok"] is True
+        conn = kb.connect()
+        try:
+            intent = kb.get_terminal_intent(conn, task_id, run_id)
+        finally:
+            conn.close()
+        assert intent is not None and intent.state == "pending"
+    finally:
+        if session_id:
+            process_registry.kill_process(session_id)
+
+
+def test_complete_worker_preserves_scratch_artifact_through_finalization(
+    terminal_worker_env,
+):
+    task_id, run_id = terminal_worker_env
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    scratch = kb.workspaces_root() / task_id
+    scratch.mkdir(parents=True, exist_ok=True)
+    artifact = scratch / "evidence.txt"
+    artifact.write_text("verified evidence", encoding="utf-8")
+    conn = kb.connect()
+    try:
+        kb.set_workspace_path(conn, task_id, str(scratch))
+    finally:
+        conn.close()
+
+    out = json.loads(
+        kt._handle_complete(
+            {"summary": "artifact done", "artifacts": [str(artifact)]}
+        )
+    )
+    assert out["ok"] is True and out["terminal_intent"] is True
+
+    conn = kb.connect()
+    try:
+        intent = kb.get_terminal_intent(conn, task_id, run_id)
+        assert intent is not None
+        prepared = intent.payload["metadata"]
+        stable_path = prepared["artifacts"][0]
+        assert stable_path != str(artifact)
+        assert stable_path in prepared["_staged_artifacts"]
+        assert os.path.isfile(stable_path)
+        assert kb.mark_terminal_intent_quiesced(
+            conn,
+            task_id,
+            run_id=run_id,
+            worker_pid=8101,
+            worker_starttime_ticks=10101,
+        ) is not None
+        assert kb.finalize_terminal_intent(
+            conn, task_id, run_id=run_id
+        ) is not None
+        kb._cleanup_workspace(conn, task_id)
+        attachments = kb.list_attachments(conn, task_id)
+        run = kb.latest_run(conn, task_id)
+        completed = [
+            event for event in kb.list_events(conn, task_id)
+            if event.kind == "completed"
+        ]
+    finally:
+        conn.close()
+
+    assert not scratch.exists()
+    assert len(attachments) == 1
+    assert attachments[0].stored_path == stable_path
+    assert os.path.isfile(stable_path)
+    assert run is not None and isinstance(run.metadata, dict)
+    assert completed
+    assert run.metadata["artifacts"] == [stable_path]
+    assert "_staged_artifacts" not in run.metadata
+    assert completed[-1].payload["artifacts"] == [stable_path]
+
+
+def test_complete_worker_scratch_artifact_replay_reuses_staged_copy(
+    terminal_worker_env,
+):
+    task_id, run_id = terminal_worker_env
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    scratch = kb.workspaces_root() / task_id
+    scratch.mkdir(parents=True, exist_ok=True)
+    artifact = scratch / "evidence.txt"
+    artifact.write_text("verified evidence", encoding="utf-8")
+    conn = kb.connect()
+    try:
+        kb.set_workspace_path(conn, task_id, str(scratch))
+    finally:
+        conn.close()
+
+    args = {"summary": "artifact done", "artifacts": [str(artifact)]}
+    first = json.loads(kt._handle_complete(args))
+    second = json.loads(kt._handle_complete(args))
+
+    conn = kb.connect()
+    try:
+        intent = kb.get_terminal_intent(conn, task_id, run_id)
+    finally:
+        conn.close()
+    assert first["ok"] is True
+    assert second["ok"] is True
+    assert intent is not None
+    stable_path = intent.payload["metadata"]["artifacts"][0]
+    assert len(list(type(artifact)(stable_path).parent.glob("*evidence.txt"))) == 1
+
+
+def test_scratch_artifact_copy_is_recovered_after_pre_intent_crash(
+    terminal_worker_env,
+    monkeypatch,
+):
+    task_id, run_id = terminal_worker_env
+    from hermes_cli import kanban_db as kb
+
+    scratch = kb.workspaces_root() / task_id
+    scratch.mkdir(parents=True, exist_ok=True)
+    artifact = scratch / "evidence.txt"
+    artifact.write_text("verified evidence", encoding="utf-8")
+    conn = kb.connect()
+    try:
+        kb.set_workspace_path(conn, task_id, str(scratch))
+        original_request = kb.request_terminal_intent
+
+        def crash_after_copy(*args, **kwargs):
+            raise SystemExit("simulated crash after copy")
+
+        monkeypatch.setattr(kb, "request_terminal_intent", crash_after_copy)
+        with pytest.raises(SystemExit, match="simulated crash"):
+            kb.request_completion_terminal_intent(
+                conn,
+                task_id,
+                expected_run_id=run_id,
+                result=None,
+                summary="done",
+                metadata={"artifacts": [str(artifact)]},
+                created_cards=[],
+            )
+        monkeypatch.setattr(kb, "request_terminal_intent", original_request)
+        intent = kb.request_completion_terminal_intent(
+            conn,
+            task_id,
+            expected_run_id=run_id,
+            result=None,
+            summary="done",
+            metadata={"artifacts": [str(artifact)]},
+            created_cards=[],
+        )
+    finally:
+        conn.close()
+
+    assert intent is not None
+    copies = [
+        path
+        for path in kb.task_attachments_dir(task_id).rglob("*evidence.txt")
+        if path.is_file()
+    ]
+    assert copies == [Path(intent.payload["metadata"]["artifacts"][0])]
+
+
+def test_complete_worker_rejects_reserved_staged_artifact_metadata(
+    terminal_worker_env,
+    tmp_path,
+):
+    task_id, run_id = terminal_worker_env
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    victim = tmp_path / "victim.txt"
+    victim.write_text("must survive", encoding="utf-8")
+    out = json.loads(
+        kt._handle_complete(
+            {
+                "summary": "done",
+                "metadata": {"_staged_artifacts": [str(victim)]},
+            }
+        )
+    )
+    conn = kb.connect()
+    try:
+        intent = kb.get_terminal_intent(conn, task_id, run_id)
+        with pytest.raises(ValueError, match="reserved"):
+            kb.complete_task(
+                conn,
+                task_id,
+                summary="done",
+                metadata={"_staged_artifacts": [str(victim)]},
+                expected_run_id=run_id,
+            )
+        task = kb.get_task(conn, task_id)
+    finally:
+        conn.close()
+
+    assert out.get("ok") is not True
+    assert "reserved" in out["error"].lower()
+    assert intent is None
+    assert task is not None and task.status == "running"
+    assert victim.exists()
+
+
+def test_rejected_terminal_intent_only_deletes_owned_staged_copies(
+    terminal_worker_env,
+):
+    task_id, run_id = terminal_worker_env
+    from hermes_cli import kanban_db as kb
+
+    conn = kb.connect()
+    try:
+        scratch_root = kb.workspaces_root() / task_id
+        scratch_root.mkdir(parents=True, exist_ok=True)
+        kb.set_workspace_path(conn, task_id, str(scratch_root))
+        task = kb.get_task(conn, task_id)
+        assert task is not None and task.workspace_path
+        scratch = Path(task.workspace_path) / "new.txt"
+        scratch.write_text("new evidence", encoding="utf-8")
+        attachment_dir = kb.task_attachments_dir(task_id)
+        attachment_dir.mkdir(parents=True, exist_ok=True)
+        existing = attachment_dir / "existing.txt"
+        existing.write_text("existing evidence", encoding="utf-8")
+        intent = kb.request_completion_terminal_intent(
+            conn,
+            task_id,
+            expected_run_id=run_id,
+            result=None,
+            summary="done",
+            metadata={"artifacts": [str(existing), str(scratch)]},
+            created_cards=[],
+        )
+        assert intent is not None
+        staged = intent.payload["metadata"]["_staged_artifacts"]
+        assert str(existing.resolve()) not in staged
+        assert len(staged) == 1
+        owned_copy = Path(staged[0])
+        assert owned_copy.exists()
+        assert kb.reject_terminal_intent(
+            conn,
+            task_id,
+            run_id=run_id,
+            reason="child drain failed",
+        ) is not None
+    finally:
+        conn.close()
+
+    assert existing.exists()
+    assert not owned_copy.exists()
 
 
 def test_show_defaults_to_env_task_id(worker_env):
@@ -1975,6 +2375,10 @@ def test_worker_complete_rejects_stale_run_id(worker_env, monkeypatch):
     conn = kb.connect()
     try:
         run1 = kb.latest_run(conn, worker_env)
+        assert run1 is not None
+        monkeypatch.setattr(
+            _kb, "_read_proc_starttime_ticks", lambda pid: int(pid) * 10 + 1
+        )
         kb._set_worker_pid(conn, worker_env, 98765)
         monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
         monkeypatch.setattr(_kb, "_pid_alive", lambda pid: False)
@@ -1982,7 +2386,9 @@ def test_worker_complete_rejects_stale_run_id(worker_env, monkeypatch):
 
         kb.claim_task(conn, worker_env)
         run2 = kb.latest_run(conn, worker_env)
+        assert run2 is not None
         assert run2.id != run1.id
+        kb._set_worker_pid(conn, worker_env, 98766)
     finally:
         conn.close()
 
@@ -2004,6 +2410,16 @@ def test_worker_complete_rejects_stale_run_id(worker_env, monkeypatch):
     out = kt._handle_complete({"summary": "current completion"})
     d = json.loads(out)
     assert d.get("ok") is True
+    assert d.get("terminal_intent") is True
+
+    conn = kb.connect()
+    try:
+        task = kb.get_task(conn, worker_env)
+        intent = kb.get_terminal_intent(conn, worker_env, run2.id)
+        assert task is not None and task.status == "running"
+        assert intent is not None and intent.state == "pending"
+    finally:
+        conn.close()
 
 
 def test_orchestrator_complete_any_task_allowed(monkeypatch, tmp_path):

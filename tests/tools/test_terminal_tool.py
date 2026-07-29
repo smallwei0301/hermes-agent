@@ -30,6 +30,16 @@ def test_terminal_schema_advertises_persistent_env_state():
     assert "do not re-source the same environment before every command" in description
 
 
+def test_background_registry_uses_kanban_card_identity(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_card")
+    assert terminal_tool._background_registry_task_id("default") == "t_card"
+
+
+def test_background_registry_keeps_normal_container_identity(monkeypatch):
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    assert terminal_tool._background_registry_task_id("default") == "default"
+
+
 def test_printf_literal_sudo_does_not_trigger_rewrite(monkeypatch):
     monkeypatch.delenv("SUDO_PASSWORD", raising=False)
     monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)

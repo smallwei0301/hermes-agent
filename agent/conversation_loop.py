@@ -5913,6 +5913,22 @@ def run_conversation(
                     assistant_message.tool_calls
                 )
 
+                # A worker terminal write must be the only tool in its model
+                # turn. Otherwise it can race a sibling tool and publish
+                # ``done`` while that sibling is still mutating or testing.
+                try:
+                    from agent.kanban_stop import mixed_batch_terminal_call_ids
+
+                    _isolated_terminal_call_ids = mixed_batch_terminal_call_ids(
+                        assistant_message.tool_calls
+                    )
+                except Exception:
+                    logger.debug(
+                        "kanban mixed-terminal batch check failed",
+                        exc_info=True,
+                    )
+                    _isolated_terminal_call_ids = set()
+
                 # Mixed-batch invalid-name handling: collect the invalid
                 # calls now so the assistant message (built below) keeps
                 # EVERY call the model emitted — providers require each
@@ -6039,6 +6055,35 @@ def run_conversation(
                         if tc.function.name in agent.valid_tool_names
                     ]
 
+                if _isolated_terminal_call_ids:
+                    from agent.tool_dispatch_helpers import make_tool_result_message
+
+                    _terminal_batch_error = json.dumps({
+                        "ok": False,
+                        "error": (
+                            "kanban_complete/kanban_block must be the only tool "
+                            "call in a worker turn. Finish sibling tools first, "
+                            "then retry the terminal tool alone."
+                        ),
+                    })
+                    _remaining_tool_calls = []
+                    for tc in assistant_message.tool_calls:
+                        if str(getattr(tc, "id", "") or "") in _isolated_terminal_call_ids:
+                            messages.append(make_tool_result_message(
+                                tc.function.name,
+                                _terminal_batch_error,
+                                tc.id,
+                                effect_disposition="none",
+                            ))
+                        else:
+                            _remaining_tool_calls.append(tc)
+                    assistant_message.tool_calls = _remaining_tool_calls
+                    logger.warning(
+                        "deferred %d kanban terminal tool(s) from mixed batch task=%s",
+                        len(_isolated_terminal_call_ids),
+                        os.environ.get("HERMES_KANBAN_TASK", ""),
+                    )
+
                 _tool_turn_persisted = None
                 try:
                     # Persist the assistant tool-call turn before any tool
@@ -6117,6 +6162,84 @@ def run_conversation(
                                 agent.stream_delta_callback(None)
                             except Exception:
                                 pass
+                    break
+
+                # A successful terminal board write is the worker's final
+                # action. Do not ask the model for another turn: that allowed
+                # workers whose card/run already read as terminal to launch
+                # broad tests or mutate the workspace after handoff. The helper
+                # is worker-scoped, matches only this batch by call id, and
+                # requires the canonical {"ok": true} tool payload, so a failed
+                # terminal attempt still gets a repair turn.
+                try:
+                    from agent.kanban_stop import successful_kanban_terminal_call
+
+                    _kanban_terminal_succeeded = successful_kanban_terminal_call(
+                        assistant_message.tool_calls,
+                        messages,
+                    )
+                except Exception:
+                    logger.debug(
+                        "kanban terminal-result stop check failed",
+                        exc_info=True,
+                    )
+                    _kanban_terminal_succeeded = False
+
+                if _kanban_terminal_succeeded:
+                    _kanban_task_id = (
+                        os.environ.get("HERMES_KANBAN_TASK", "").strip()
+                    )
+                    try:
+                        from agent.kanban_stop import (
+                            drain_kanban_terminal_children,
+                            reject_kanban_terminal_intent_for_worker,
+                        )
+
+                        _kanban_children_quiesced = drain_kanban_terminal_children(
+                            task_id=_kanban_task_id,
+                            parent_session_id=agent.session_id or "",
+                        )
+                    except Exception:
+                        logger.exception("kanban terminal child drain check failed")
+                        _kanban_children_quiesced = False
+                    if not _kanban_children_quiesced:
+                        _drain_reason = (
+                            "tracked child work did not quiesce after terminal write"
+                        )
+                        try:
+                            _run_id = int(
+                                os.environ.get("HERMES_KANBAN_RUN_ID", "")
+                            )
+                            _rejected = reject_kanban_terminal_intent_for_worker(
+                                task_id=_kanban_task_id,
+                                run_id=_run_id,
+                                reason=_drain_reason,
+                            )
+                        except Exception:
+                            _rejected = False
+                            logger.exception(
+                                "kanban terminal child-drain rejection failed"
+                            )
+                        _turn_exit_reason = "kanban_terminal_child_drain_failed"
+                        final_response = (
+                            "Kanban terminal write was rejected because tracked "
+                            "child work did not quiesce."
+                        )
+                        logger.error(
+                            "kanban worker child drain failed task=%s rejected=%s",
+                            _kanban_task_id,
+                            _rejected,
+                        )
+                        break
+                    _turn_exit_reason = "kanban_terminal_tool_succeeded"
+                    final_response = (
+                        "Kanban terminal write succeeded; worker exiting."
+                    )
+                    logger.info(
+                        "kanban worker exiting immediately after terminal tool "
+                        "task=%s",
+                        os.environ.get("HERMES_KANBAN_TASK", ""),
+                    )
                     break
 
                 # Reset per-turn retry counters after successful tool

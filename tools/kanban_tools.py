@@ -536,6 +536,35 @@ def _handle_list(args: dict, **kw) -> str:
         return tool_error(f"kanban_list: {e}")
 
 
+def _terminal_child_work_error(task_id: str, session_id: Optional[str]) -> Optional[str]:
+    """Reject terminal handoff while tracked child work can still mutate state."""
+    try:
+        from tools.process_registry import process_registry
+
+        if process_registry.has_active_processes(task_id):
+            return (
+                "active background process(es) still belong to this Kanban task; "
+                "wait for or kill them with the process tool before retrying"
+            )
+        session_id = str(session_id or "").strip()
+        if session_id:
+            from tools.async_delegation import list_async_delegations
+
+            if any(
+                str(item.get("parent_session_id") or "") == session_id
+                and str(item.get("status") or "")
+                in {"running", "stalling", "finalizing"}
+                for item in list_async_delegations()
+            ):
+                return (
+                    "active background delegation(s) still belong to this Kanban "
+                    "worker; wait for them to finish before retrying"
+                )
+    except Exception as exc:
+        return f"could not verify background child quiescence: {exc}"
+    return None
+
+
 def _handle_complete(args: dict, **kw) -> str:
     """Mark the current task done with a structured handoff."""
     delegated_err = _reject_delegated_child_mutation("kanban_complete")
@@ -626,6 +655,14 @@ def _handle_complete(args: dict, **kw) -> str:
             f"metadata must be an object/dict, got {type(metadata).__name__}"
         )
     metadata = _stamp_worker_session_metadata(tid, metadata)
+    worker_run_id = _worker_run_id(tid)
+    if worker_run_id is not None:
+        child_error = _terminal_child_work_error(
+            tid,
+            kw.get("session_id") or os.environ.get("HERMES_SESSION_ID"),
+        )
+        if child_error:
+            return tool_error(f"kanban_complete blocked: {child_error}")
     board = args.get("board")
     try:
         kb, conn = _connect(board=board)
@@ -666,12 +703,33 @@ def _handle_complete(args: dict, **kw) -> str:
                         f"and keep this task alive."
                     )
 
+            run_id = worker_run_id
             try:
+                if run_id is not None:
+                    intent = kb.request_completion_terminal_intent(
+                        conn,
+                        tid,
+                        expected_run_id=run_id,
+                        result=result,
+                        summary=summary,
+                        metadata=metadata,
+                        created_cards=created_cards,
+                    )
+                    if intent is None:
+                        return tool_error(
+                            f"could not request terminal completion for {tid} "
+                            f"(stale run or missing process identity)"
+                        )
+                    return _ok(
+                        task_id=tid,
+                        run_id=run_id,
+                        terminal_intent=True,
+                    )
                 ok = kb.complete_task(
                     conn, tid,
                     result=result, summary=summary, metadata=metadata,
                     created_cards=created_cards,
-                    expected_run_id=_worker_run_id(tid),
+                    expected_run_id=None,
                 )
             except kb.ArtifactPreservationError as artifact_err:
                 return tool_error(
@@ -733,6 +791,14 @@ def _handle_block(args: dict, **kw) -> str:
         return tool_error("reason is required — explain what input you need")
     reason = redact_sensitive_text(str(reason), force=True)
     kind = args.get("kind")
+    worker_run_id = _worker_run_id(tid)
+    if worker_run_id is not None:
+        child_error = _terminal_child_work_error(
+            tid,
+            kw.get("session_id") or os.environ.get("HERMES_SESSION_ID"),
+        )
+        if child_error:
+            return tool_error(f"kanban_block blocked: {child_error}")
     board = args.get("board")
     try:
         kb, conn = _connect(board=board)
@@ -766,11 +832,32 @@ def _handle_block(args: dict, **kw) -> str:
                 f"completion judge will evaluate it."
             )
         try:
+            run_id = worker_run_id
+            if run_id is not None:
+                intent = kb.request_terminal_intent(
+                    conn,
+                    tid,
+                    expected_run_id=run_id,
+                    outcome="blocked",
+                    payload={"reason": reason, "kind": kind},
+                )
+                if intent is None:
+                    return tool_error(
+                        f"could not request terminal block for {tid} "
+                        f"(stale run or missing process identity)"
+                    )
+                return _ok(
+                    task_id=tid,
+                    run_id=run_id,
+                    status="running",
+                    block_kind=kind,
+                    terminal_intent=True,
+                )
             ok = kb.block_task(
                 conn, tid,
                 reason=reason,
                 kind=kind,
-                expected_run_id=_worker_run_id(tid),
+                expected_run_id=None,
             )
             if not ok:
                 return tool_error(

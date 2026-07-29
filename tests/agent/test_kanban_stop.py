@@ -7,7 +7,9 @@ import pytest
 from agent.kanban_stop import (
     build_kanban_stop_nudge,
     kanban_stop_nudge_enabled,
+    mixed_batch_terminal_call_ids,
     session_called_kanban_terminal,
+    successful_kanban_terminal_call,
 )
 
 
@@ -74,7 +76,12 @@ def test_no_nudge_after_kanban_complete(clear_kanban_env):
                 }
             ],
         },
-        {"role": "tool", "name": "kanban_complete", "tool_call_id": "1", "content": "done"},
+        {
+            "role": "tool",
+            "name": "kanban_complete",
+            "tool_call_id": "1",
+            "content": '{"ok": true, "task_id": "t_abc"}',
+        },
     ]
     assert session_called_kanban_terminal(messages) is True
     assert build_kanban_stop_nudge(messages=messages) is None
@@ -83,9 +90,52 @@ def test_no_nudge_after_kanban_complete(clear_kanban_env):
 def test_no_nudge_after_kanban_block(clear_kanban_env):
     clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
     messages = [
-        {"role": "tool", "name": "kanban_block", "tool_call_id": "1", "content": "blocked"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "1",
+                    "type": "function",
+                    "function": {"name": "kanban_block", "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "name": "kanban_block",
+            "tool_call_id": "1",
+            "content": '{"ok": true, "task_id": "t_abc", "status": "blocked"}',
+        },
     ]
     assert build_kanban_stop_nudge(messages=messages) is None
+
+
+def test_failed_terminal_call_still_nudges_worker_to_retry(clear_kanban_env):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "1",
+                    "type": "function",
+                    "function": {"name": "kanban_complete", "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "name": "kanban_complete",
+            "tool_call_id": "1",
+            "content": '{"ok": false, "error": "handoff rejected"}',
+        },
+    ]
+    assert session_called_kanban_terminal(messages) is True
+    nudge = build_kanban_stop_nudge(messages=messages)
+    assert nudge is not None
+    assert "kanban_complete" in nudge
 
 
 def test_nudge_budget_exhausted(clear_kanban_env):
@@ -93,6 +143,275 @@ def test_nudge_budget_exhausted(clear_kanban_env):
     assert build_kanban_stop_nudge(messages=[], attempts=2) is None
     assert build_kanban_stop_nudge(messages=[], attempts=1, max_attempts=1) is None
     assert build_kanban_stop_nudge(messages=[], attempts=0, max_attempts=1) is not None
+
+
+@pytest.mark.parametrize("tool_name", ["kanban_complete", "kanban_block"])
+def test_current_successful_terminal_result_is_detected(
+    clear_kanban_env, tool_name
+):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    tool_calls = [
+        {
+            "id": "terminal-1",
+            "function": {"name": tool_name, "arguments": "{}"},
+        }
+    ]
+    messages = [
+        {
+            "role": "tool",
+            "name": tool_name,
+            "tool_call_id": "terminal-1",
+            "content": '{"ok": true, "task_id": "t_abc"}',
+        }
+    ]
+    assert successful_kanban_terminal_call(tool_calls, messages) is True
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "\n\n[OUT-OF-BAND USER MESSAGE — delivered mid-turn]\nstop\n[/OUT-OF-BAND USER MESSAGE]",
+        "\n\n[tool result metadata appended after execution]",
+    ],
+)
+def test_successful_terminal_result_allows_executor_suffix(
+    clear_kanban_env, suffix
+):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    tool_calls = [
+        {
+            "id": "terminal-1",
+            "function": {"name": "kanban_complete", "arguments": "{}"},
+        }
+    ]
+    messages = [
+        {
+            "role": "tool",
+            "name": "kanban_complete",
+            "tool_call_id": "terminal-1",
+            "content": '{"ok": true, "task_id": "t_abc"}' + suffix,
+        }
+    ]
+    assert successful_kanban_terminal_call(tool_calls, messages) is True
+
+
+@pytest.mark.parametrize(
+    "content",
+    ['{"ok": false, "error": "retry"}', "not-json", '{"success": true}'],
+)
+def test_failed_or_noncanonical_terminal_result_does_not_stop(
+    clear_kanban_env, content
+):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    tool_calls = [
+        {
+            "id": "terminal-1",
+            "function": {"name": "kanban_complete", "arguments": "{}"},
+        }
+    ]
+    messages = [
+        {
+            "role": "tool",
+            "name": "kanban_complete",
+            "tool_call_id": "terminal-1",
+            "content": content,
+        }
+    ]
+    assert successful_kanban_terminal_call(tool_calls, messages) is False
+
+
+def test_terminal_result_must_match_current_call_id(clear_kanban_env):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    tool_calls = [
+        {
+            "id": "current",
+            "function": {"name": "kanban_complete", "arguments": "{}"},
+        }
+    ]
+    stale_messages = [
+        {
+            "role": "tool",
+            "name": "kanban_complete",
+            "tool_call_id": "old",
+            "content": '{"ok": true}',
+        }
+    ]
+    assert successful_kanban_terminal_call(tool_calls, stale_messages) is False
+
+
+def test_terminal_success_requires_matching_call_name(clear_kanban_env):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    tool_calls = [
+        {
+            "id": "terminal-1",
+            "function": {"name": "kanban_complete", "arguments": "{}"},
+        }
+    ]
+    mismatched_messages = [
+        {
+            "role": "tool",
+            "name": "kanban_block",
+            "tool_call_id": "terminal-1",
+            "content": '{"ok": true}',
+        }
+    ]
+    assert successful_kanban_terminal_call(tool_calls, mismatched_messages) is False
+
+
+def test_terminal_success_does_not_stop_non_worker(clear_kanban_env):
+    tool_calls = [
+        {
+            "id": "terminal-1",
+            "function": {"name": "kanban_complete", "arguments": "{}"},
+        }
+    ]
+    messages = [
+        {
+            "role": "tool",
+            "name": "kanban_complete",
+            "tool_call_id": "terminal-1",
+            "content": '{"ok": true}',
+        }
+    ]
+    assert successful_kanban_terminal_call(tool_calls, messages) is False
+
+
+def test_terminal_child_drain_kills_task_processes_and_interrupts_delegations(
+    clear_kanban_env,
+):
+    from agent.kanban_stop import drain_kanban_terminal_children
+
+    class Registry:
+        active = True
+
+        def kill_all(self, task_id=None):
+            assert task_id == "t_abc"
+            self.active = False
+            return 1
+
+        def has_active_processes(self, task_id):
+            return self.active
+
+    class Delegations:
+        interrupted = False
+
+        def interrupt_for_session(self, **kwargs):
+            assert kwargs["parent_session_id"] == "session-1"
+            self.interrupted = True
+            return 1
+
+        def list_async_delegations(self):
+            return [
+                {
+                    "parent_session_id": "session-1",
+                    "status": "interrupted" if self.interrupted else "running",
+                }
+            ]
+
+    assert drain_kanban_terminal_children(
+        task_id="t_abc",
+        parent_session_id="session-1",
+        timeout_seconds=0.1,
+        poll_interval=0.001,
+        process_registry_obj=Registry(),
+        delegation_api=Delegations(),
+    ) is True
+
+
+def test_terminal_child_drain_fails_closed_when_process_survives(clear_kanban_env):
+    from agent.kanban_stop import drain_kanban_terminal_children
+
+    class Registry:
+        def kill_all(self, task_id=None):
+            return 0
+
+        def has_active_processes(self, task_id):
+            return True
+
+    class Delegations:
+        def interrupt_for_session(self, **kwargs):
+            return 0
+
+        def list_async_delegations(self):
+            return []
+
+    assert drain_kanban_terminal_children(
+        task_id="t_abc",
+        parent_session_id="session-1",
+        timeout_seconds=0.01,
+        poll_interval=0.001,
+        process_registry_obj=Registry(),
+        delegation_api=Delegations(),
+    ) is False
+
+
+def test_terminal_child_drain_fails_closed_when_delegation_survives(
+    clear_kanban_env,
+):
+    from agent.kanban_stop import drain_kanban_terminal_children
+
+    class Registry:
+        def kill_all(self, task_id=None):
+            return 0
+
+        def has_active_processes(self, task_id):
+            return False
+
+    class Delegations:
+        def interrupt_for_session(self, **kwargs):
+            return 1
+
+        def list_async_delegations(self):
+            return [{"parent_session_id": "session-1", "status": "running"}]
+
+    assert drain_kanban_terminal_children(
+        task_id="t_abc",
+        parent_session_id="session-1",
+        timeout_seconds=0.01,
+        poll_interval=0.001,
+        process_registry_obj=Registry(),
+        delegation_api=Delegations(),
+    ) is False
+
+
+def test_mixed_batch_terminal_call_requires_isolation(clear_kanban_env):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    mixed = [
+        {
+            "id": "search-1",
+            "function": {"name": "web_search", "arguments": "{}"},
+        },
+        {
+            "id": "terminal-1",
+            "function": {"name": "kanban_complete", "arguments": "{}"},
+        },
+    ]
+    assert mixed_batch_terminal_call_ids(mixed) == {"terminal-1"}
+
+
+def test_single_terminal_call_does_not_require_isolation(clear_kanban_env):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    terminal_only = [
+        {
+            "id": "terminal-1",
+            "function": {"name": "kanban_block", "arguments": "{}"},
+        }
+    ]
+    assert mixed_batch_terminal_call_ids(terminal_only) == set()
+
+
+def test_mixed_batch_policy_does_not_affect_non_worker(clear_kanban_env):
+    mixed = [
+        {
+            "id": "search-1",
+            "function": {"name": "web_search", "arguments": "{}"},
+        },
+        {
+            "id": "terminal-1",
+            "function": {"name": "kanban_complete", "arguments": "{}"},
+        },
+    ]
+    assert mixed_batch_terminal_call_ids(mixed) == set()
 
 
 # ── Integration: agent nudge + dispatcher bounded retry ──────────────

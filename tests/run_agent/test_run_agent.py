@@ -4628,6 +4628,200 @@ class TestRunConversation:
         assert mock_handle_function_call.call_args.kwargs["tool_call_id"] == "c1"
         assert mock_handle_function_call.call_args.kwargs["session_id"] == agent.session_id
 
+    def test_successful_kanban_terminal_tool_stops_without_another_model_turn(
+        self, agent, monkeypatch
+    ):
+        """A worker must exit immediately after its terminal board write succeeds.
+
+        Regression for a worker that called ``kanban_complete`` and then kept
+        issuing broad tests while the card/run already read as terminal.
+        """
+        self._setup_agent(agent)
+        agent.valid_tool_names.add("kanban_complete")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_terminal")
+        tc = _mock_tool_call(
+            name="kanban_complete",
+            arguments='{"summary":"verified handoff"}',
+            call_id="c-terminal",
+        )
+        terminal_turn = _mock_response(
+            content="", finish_reason="tool_calls", tool_calls=[tc]
+        )
+        forbidden_followup = _mock_response(
+            content="SHOULD_NOT_RUN", finish_reason="stop"
+        )
+        agent.client.chat.completions.create.side_effect = [
+            terminal_turn,
+            forbidden_followup,
+        ]
+
+        with (
+            patch(
+                "run_agent.handle_function_call",
+                return_value='{"ok":true,"task_id":"t_terminal","run_id":1}',
+            ) as mock_handle_function_call,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("finish the kanban task")
+
+        assert result["api_calls"] == 1
+        assert agent.client.chat.completions.create.call_count == 1
+        mock_handle_function_call.assert_called_once()
+        assert result["turn_exit_reason"] == "kanban_terminal_tool_succeeded"
+        assert "SHOULD_NOT_RUN" not in result["final_response"]
+
+    def test_kanban_terminal_child_drain_failure_rejects_intent(
+        self, agent, monkeypatch
+    ):
+        self._setup_agent(agent)
+        agent.valid_tool_names.add("kanban_complete")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_terminal")
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "7")
+        tc = _mock_tool_call(
+            name="kanban_complete",
+            arguments='{"summary":"verified handoff"}',
+            call_id="c-terminal",
+        )
+        agent.client.chat.completions.create.side_effect = [
+            _mock_response(content="", finish_reason="tool_calls", tool_calls=[tc]),
+            _mock_response(content="SHOULD_NOT_RUN", finish_reason="stop"),
+        ]
+        with (
+            patch(
+                "run_agent.handle_function_call",
+                return_value='{"ok":true,"task_id":"t_terminal","run_id":7}',
+            ),
+            patch(
+                "agent.kanban_stop.drain_kanban_terminal_children",
+                return_value=False,
+            ),
+            patch(
+                "agent.kanban_stop.reject_kanban_terminal_intent_for_worker",
+                return_value=True,
+            ) as reject_intent,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("finish the kanban task")
+
+        assert result["api_calls"] == 1
+        assert agent.client.chat.completions.create.call_count == 1
+        assert result["turn_exit_reason"] == "kanban_terminal_child_drain_failed"
+        reject_intent.assert_called_once_with(
+            task_id="t_terminal",
+            run_id=7,
+            reason="tracked child work did not quiesce after terminal write",
+        )
+        assert "SHOULD_NOT_RUN" not in result["final_response"]
+
+    def test_failed_kanban_terminal_tool_can_retry_before_worker_exit(
+        self, agent, monkeypatch
+    ):
+        self._setup_agent(agent)
+        agent.valid_tool_names.add("kanban_complete")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_terminal")
+        first_call = _mock_tool_call(
+            name="kanban_complete",
+            arguments='{"summary":"rejected handoff"}',
+            call_id="c-terminal-first",
+        )
+        retry_call = _mock_tool_call(
+            name="kanban_complete",
+            arguments='{"summary":"accepted handoff"}',
+            call_id="c-terminal-retry",
+        )
+        agent.client.chat.completions.create.side_effect = [
+            _mock_response(
+                content="", finish_reason="tool_calls", tool_calls=[first_call]
+            ),
+            _mock_response(content="I am done", finish_reason="stop"),
+            _mock_response(
+                content="", finish_reason="tool_calls", tool_calls=[retry_call]
+            ),
+        ]
+        executed_at = []
+
+        def handle(function_name, *_args, **_kwargs):
+            executed_at.append(agent.client.chat.completions.create.call_count)
+            if len(executed_at) == 1:
+                return '{"ok":false,"error":"handoff rejected"}'
+            return '{"ok":true,"task_id":"t_terminal","run_id":1}'
+
+        with (
+            patch("run_agent.handle_function_call", side_effect=handle),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("complete with a valid handoff")
+
+        assert executed_at == [1, 3]
+        assert result["api_calls"] == 3
+        assert result["turn_exit_reason"] == "kanban_terminal_tool_succeeded"
+
+    def test_kanban_terminal_tool_is_not_executed_in_mixed_batch(
+        self, agent, monkeypatch
+    ):
+        """A terminal write must not race sibling tools in the same model turn."""
+        self._setup_agent(agent)
+        agent.valid_tool_names.add("kanban_complete")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_terminal")
+        search_call = _mock_tool_call(
+            name="web_search", arguments="{}", call_id="c-search"
+        )
+        terminal_call = _mock_tool_call(
+            name="kanban_complete",
+            arguments='{"summary":"premature handoff"}',
+            call_id="c-terminal",
+        )
+        mixed_turn = _mock_response(
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=[search_call, terminal_call],
+        )
+        repair_turn = _mock_response(
+            content="terminal call must be retried alone", finish_reason="stop"
+        )
+        retry_terminal_call = _mock_tool_call(
+            name="kanban_complete",
+            arguments='{"summary":"isolated handoff"}',
+            call_id="c-terminal-retry",
+        )
+        isolated_terminal_turn = _mock_response(
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=[retry_terminal_call],
+        )
+        agent.client.chat.completions.create.side_effect = [
+            mixed_turn,
+            repair_turn,
+            isolated_terminal_turn,
+        ]
+        executed = []
+
+        def handle(function_name, *_args, **_kwargs):
+            executed.append(
+                (function_name, agent.client.chat.completions.create.call_count)
+            )
+            if function_name == "kanban_complete":
+                return '{"ok":true,"task_id":"t_terminal","run_id":1}'
+            return "search result"
+
+        with (
+            patch("run_agent.handle_function_call", side_effect=handle),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("finish after checking evidence")
+
+        assert executed == [("web_search", 1), ("kanban_complete", 3)]
+        assert result["api_calls"] == 3
+        assert result["turn_exit_reason"] == "kanban_terminal_tool_succeeded"
+
     def test_tool_call_none_args_verbose_logging_does_not_crash(self, agent):
         self._setup_agent(agent)
         agent.verbose_logging = True

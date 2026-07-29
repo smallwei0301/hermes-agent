@@ -864,6 +864,94 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
 # ---------------------------------------------------------------------------
 
 @dataclass
+class TerminalIntent:
+    """Durable terminal request awaiting exact-process quiescence."""
+
+    task_id: str
+    run_id: int
+    outcome: str
+    payload: dict
+    state: str
+    workflow_id: Optional[str]
+    workflow_generation: Optional[int]
+    claim_lock: str
+    worker_pid: int
+    worker_starttime_ticks: int
+    requested_at: int
+    quiesced_at: Optional[int] = None
+    finalized_at: Optional[int] = None
+    rejection_reason: Optional[str] = None
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> "TerminalIntent":
+        try:
+            payload = json.loads(row["payload"])
+        except Exception as exc:  # pragma: no cover - DB invariant corruption
+            raise ValueError("terminal intent payload is not valid JSON") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("terminal intent payload must be an object")
+        return cls(
+            task_id=str(row["task_id"]),
+            run_id=int(row["run_id"]),
+            outcome=str(row["outcome"]),
+            payload=payload,
+            state=str(row["state"]),
+            workflow_id=row["workflow_id"],
+            workflow_generation=(
+                int(row["workflow_generation"])
+                if row["workflow_generation"] is not None
+                else None
+            ),
+            claim_lock=str(row["claim_lock"]),
+            worker_pid=int(row["worker_pid"]),
+            worker_starttime_ticks=int(row["worker_starttime_ticks"]),
+            requested_at=int(row["requested_at"]),
+            quiesced_at=(
+                int(row["quiesced_at"])
+                if row["quiesced_at"] is not None
+                else None
+            ),
+            finalized_at=(
+                int(row["finalized_at"])
+                if row["finalized_at"] is not None
+                else None
+            ),
+            rejection_reason=row["rejection_reason"],
+        )
+
+
+@dataclass
+class Workflow:
+    """Concrete workflow instance carrying the durable pause generation."""
+
+    id: str
+    template_id: str
+    generation: int
+    state: str
+    created_at: int
+    updated_at: int
+    paused_at: Optional[int] = None
+    stopped_by: Optional[str] = None
+    stop_reason: Optional[str] = None
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> "Workflow":
+        return cls(
+            id=str(row["id"]),
+            template_id=str(row["template_id"]),
+            generation=int(row["generation"]),
+            state=str(row["state"]),
+            created_at=int(row["created_at"]),
+            updated_at=int(row["updated_at"]),
+            paused_at=(
+                int(row["paused_at"]) if row["paused_at"] is not None else None
+            ),
+            stopped_by=row["stopped_by"],
+            stop_reason=row["stop_reason"],
+        )
+
+
+@dataclass
 class Task:
     """In-memory view of a row from the ``tasks`` table."""
 
@@ -895,12 +983,15 @@ class Task:
     # (Pre-rename column: ``spawn_failures``.)
     consecutive_failures: int = 0
     worker_pid: Optional[int] = None
+    worker_starttime_ticks: Optional[int] = None
     # Short excerpt of the last failure's error text (any outcome, not
     # just spawn). Pre-rename column: ``last_spawn_error``.
     last_failure_error: Optional[str] = None
     max_runtime_seconds: Optional[int] = None
     last_heartbeat_at: Optional[int] = None
     current_run_id: Optional[int] = None
+    workflow_id: Optional[str] = None
+    workflow_generation: Optional[int] = None
     workflow_template_id: Optional[str] = None
     current_step_key: Optional[str] = None
     # Force-loaded skills for the worker on this task (passed via
@@ -991,6 +1082,12 @@ class Task:
                 else (row["spawn_failures"] if "spawn_failures" in keys else 0)
             ),
             worker_pid=row["worker_pid"] if "worker_pid" in keys else None,
+            worker_starttime_ticks=(
+                int(row["worker_starttime_ticks"])
+                if "worker_starttime_ticks" in keys
+                and row["worker_starttime_ticks"] is not None
+                else None
+            ),
             last_failure_error=(
                 row["last_failure_error"] if "last_failure_error" in keys
                 # Same belt-and-suspenders fallback as consecutive_failures above.
@@ -1004,6 +1101,15 @@ class Task:
             ),
             current_run_id=(
                 row["current_run_id"] if "current_run_id" in keys else None
+            ),
+            workflow_id=(
+                row["workflow_id"] if "workflow_id" in keys else None
+            ),
+            workflow_generation=(
+                int(row["workflow_generation"])
+                if "workflow_generation" in keys
+                and row["workflow_generation"] is not None
+                else None
             ),
             workflow_template_id=(
                 row["workflow_template_id"] if "workflow_template_id" in keys else None
@@ -1162,6 +1268,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- exceeds DEFAULT_FAILURE_LIMIT consecutive non-successes.
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
     worker_pid           INTEGER,
+    -- Linux /proc/<pid>/stat field 22 captured at spawn. PID alone is not
+    -- a process identity because it can be reused before reconciliation.
+    worker_starttime_ticks INTEGER,
     -- Short excerpt of the most recent failure's error text.
     last_failure_error   TEXT,
     max_runtime_seconds  INTEGER,
@@ -1169,6 +1278,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- Pointer into task_runs for the currently-active run (NULL if no
     -- run is in-flight). Denormalised for cheap reads.
     current_run_id       INTEGER,
+    -- Workflow instance identity and generation are distinct from the reusable
+    -- template/step labels below. NULL keeps standalone v1 tasks unchanged.
+    workflow_id          TEXT,
+    workflow_generation  INTEGER,
     -- Forward-compat for v2 workflow routing. In v1 the kernel writes
     -- these when the task is opted into a template but otherwise ignores
     -- them; the dispatcher doesn't consult them for routing yet.
@@ -1258,11 +1371,14 @@ CREATE TABLE IF NOT EXISTS task_runs (
     task_id             TEXT NOT NULL,
     profile             TEXT,
     step_key            TEXT,
+    workflow_id         TEXT,
+    workflow_generation INTEGER,
     status              TEXT NOT NULL,
     -- status: running | done | blocked | crashed | timed_out | failed | released
     claim_lock          TEXT,
     claim_expires       INTEGER,
     worker_pid          INTEGER,
+    worker_starttime_ticks INTEGER,
     max_runtime_seconds INTEGER,
     last_heartbeat_at   INTEGER,
     started_at          INTEGER NOT NULL,
@@ -1274,6 +1390,49 @@ CREATE TABLE IF NOT EXISTS task_runs (
     metadata            TEXT,
     error               TEXT
 );
+
+-- Workflow instances provide the durable owner stop/pause generation barrier.
+-- Reusable template identity remains on tasks; this row is the concrete run.
+CREATE TABLE IF NOT EXISTS workflows (
+    id          TEXT PRIMARY KEY,
+    template_id TEXT NOT NULL,
+    generation  INTEGER NOT NULL DEFAULT 0 CHECK (generation >= 0),
+    state       TEXT NOT NULL CHECK (
+        state IN ('active', 'pausing', 'paused', 'cancelled', 'completed')
+    ),
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    paused_at   INTEGER,
+    stopped_by  TEXT,
+    stop_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_workflows_state_generation
+    ON workflows(state, generation);
+
+-- A worker terminal tool records durable intent first. The task/run stay
+-- running until the dispatcher proves the exact process tree quiesced and an
+-- exact-attempt finalizer commits the canonical terminal transition.
+CREATE TABLE IF NOT EXISTS task_terminal_intents (
+    task_id               TEXT NOT NULL,
+    run_id                INTEGER NOT NULL,
+    workflow_id           TEXT,
+    workflow_generation   INTEGER,
+    claim_lock            TEXT,
+    worker_pid            INTEGER,
+    worker_starttime_ticks INTEGER,
+    outcome               TEXT NOT NULL CHECK (outcome IN ('completed', 'blocked')),
+    payload               TEXT NOT NULL,
+    state                 TEXT NOT NULL CHECK (
+        state IN ('pending', 'quiesced', 'finalized', 'rejected')
+    ),
+    requested_at          INTEGER NOT NULL,
+    quiesced_at           INTEGER,
+    finalized_at          INTEGER,
+    rejection_reason      TEXT,
+    PRIMARY KEY (task_id, run_id)
+);
+CREATE INDEX IF NOT EXISTS idx_terminal_intents_state_requested
+    ON task_terminal_intents(state, requested_at);
 
 -- Files attached to a task (PDFs, images, source documents). The blob
 -- lives on disk under ``attachments_root(board)/<task_id>/<stored_name>``;
@@ -2323,6 +2482,13 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             )
     if "worker_pid" not in cols:
         _add_column_if_missing(conn, "tasks", "worker_pid", "worker_pid INTEGER")
+    if "worker_starttime_ticks" not in cols:
+        _add_column_if_missing(
+            conn,
+            "tasks",
+            "worker_starttime_ticks",
+            "worker_starttime_ticks INTEGER",
+        )
     if "last_failure_error" not in cols:
         added = _add_column_if_missing(
             conn, "tasks", "last_failure_error", "last_failure_error TEXT"
@@ -2342,6 +2508,15 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     if "current_run_id" not in cols:
         _add_column_if_missing(
             conn, "tasks", "current_run_id", "current_run_id INTEGER"
+        )
+    if "workflow_id" not in cols:
+        _add_column_if_missing(conn, "tasks", "workflow_id", "workflow_id TEXT")
+    if "workflow_generation" not in cols:
+        _add_column_if_missing(
+            conn,
+            "tasks",
+            "workflow_generation",
+            "workflow_generation INTEGER",
         )
     if "workflow_template_id" not in cols:
         _add_column_if_missing(
@@ -2427,6 +2602,41 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)"
     )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_workflow_generation "
+        "ON tasks(workflow_id, workflow_generation)"
+    )
+
+    run_table_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type = 'table' AND name = 'task_runs'"
+    ).fetchone() is not None
+    if run_table_exists:
+        run_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(task_runs)")
+        }
+        if "workflow_id" not in run_cols:
+            _add_column_if_missing(
+                conn, "task_runs", "workflow_id", "workflow_id TEXT"
+            )
+        if "workflow_generation" not in run_cols:
+            _add_column_if_missing(
+                conn,
+                "task_runs",
+                "workflow_generation",
+                "workflow_generation INTEGER",
+            )
+        if "worker_starttime_ticks" not in run_cols:
+            _add_column_if_missing(
+                conn,
+                "task_runs",
+                "worker_starttime_ticks",
+                "worker_starttime_ticks INTEGER",
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_runs_workflow_generation "
+            "ON task_runs(workflow_id, workflow_generation, status)"
+        )
 
     # task_events gained a run_id column; back-fill it as NULL for
     # historical events (they predate runs and can't be attributed).
@@ -2794,6 +3004,788 @@ def _new_task_id() -> str:
     return "t_" + secrets.token_hex(4)
 
 
+def _new_workflow_id() -> str:
+    return "wf_" + secrets.token_hex(8)
+
+
+def get_workflow(
+    conn: sqlite3.Connection, workflow_id: str
+) -> Optional[Workflow]:
+    row = conn.execute(
+        "SELECT * FROM workflows WHERE id = ?", (workflow_id,)
+    ).fetchone()
+    return Workflow.from_row(row) if row is not None else None
+
+
+def create_workflow(
+    conn: sqlite3.Connection,
+    *,
+    template_id: str,
+    workflow_id: Optional[str] = None,
+    initial_state: str = "active",
+) -> Workflow:
+    """Create a concrete workflow instance with generation zero."""
+    template_id = str(template_id or "").strip()
+    if not template_id:
+        raise ValueError("template_id is required")
+    workflow_id = str(workflow_id or _new_workflow_id()).strip()
+    if (
+        not workflow_id.startswith("wf_")
+        or len(workflow_id) > 128
+        or any(ch.isspace() or ch in "/\\" for ch in workflow_id)
+    ):
+        raise ValueError("workflow_id must be a safe wf_* identifier")
+    if initial_state not in {"active", "paused"}:
+        raise ValueError("initial_state must be active or paused")
+    now = int(time.time())
+    with write_txn(conn):
+        conn.execute(
+            "INSERT INTO workflows "
+            "(id, template_id, generation, state, created_at, updated_at, paused_at) "
+            "VALUES (?, ?, 0, ?, ?, ?, ?)",
+            (
+                workflow_id,
+                template_id,
+                initial_state,
+                now,
+                now,
+                now if initial_state == "paused" else None,
+            ),
+        )
+    created = get_workflow(conn, workflow_id)
+    if created is None:  # pragma: no cover - defensive readback invariant
+        raise RuntimeError("workflow insert committed but readback failed")
+    return created
+
+
+def pause_workflow(
+    conn: sqlite3.Connection,
+    workflow_id: str,
+    *,
+    expected_generation: int,
+    stopped_by: str,
+    reason: str,
+) -> Optional[Workflow]:
+    """Commit the owner stop barrier and advance the workflow generation."""
+    now = int(time.time())
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE workflows "
+            "SET state = 'paused', generation = generation + 1, "
+            "    updated_at = ?, paused_at = ?, stopped_by = ?, stop_reason = ? "
+            "WHERE id = ? AND state = 'active' AND generation = ?",
+            (
+                now,
+                now,
+                str(stopped_by or "").strip() or None,
+                str(reason or "").strip() or None,
+                workflow_id,
+                int(expected_generation),
+            ),
+        )
+        if cur.rowcount != 1:
+            return None
+    return get_workflow(conn, workflow_id)
+
+
+def resume_workflow(
+    conn: sqlite3.Connection,
+    workflow_id: str,
+    *,
+    expected_generation: int,
+    task_ids: Iterable[str],
+) -> Optional[Workflow]:
+    """Resume one paused generation and rebase only selected pending tasks."""
+    selected = tuple(dict.fromkeys(str(tid) for tid in task_ids if tid))
+    now = int(time.time())
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT generation FROM workflows "
+            "WHERE id = ? AND state = 'paused' AND generation = ?",
+            (workflow_id, int(expected_generation)),
+        ).fetchone()
+        if row is None:
+            return None
+        if selected:
+            placeholders = ",".join("?" for _ in selected)
+            rows = conn.execute(
+                "SELECT id, status FROM tasks "
+                f"WHERE id IN ({placeholders}) AND workflow_id = ?",
+                (*selected, workflow_id),
+            ).fetchall()
+            found = {str(item["id"]): str(item["status"]) for item in rows}
+            missing = [task_id for task_id in selected if task_id not in found]
+            if missing:
+                raise ValueError(
+                    "resume task does not belong to workflow: " + ", ".join(missing)
+                )
+            non_pending = [
+                task_id
+                for task_id, status in found.items()
+                if status not in {"triage", "todo", "ready", "review", "blocked", "scheduled"}
+            ]
+            if non_pending:
+                raise ValueError(
+                    "resume only accepts nonterminal pending tasks: "
+                    + ", ".join(non_pending)
+                )
+            conn.execute(
+                "UPDATE tasks SET workflow_generation = ? "
+                f"WHERE id IN ({placeholders}) AND workflow_id = ?",
+                (int(expected_generation), *selected, workflow_id),
+            )
+        cur = conn.execute(
+            "UPDATE workflows "
+            "SET state = 'active', updated_at = ?, paused_at = NULL, "
+            "    stopped_by = NULL, stop_reason = NULL "
+            "WHERE id = ? AND state = 'paused' AND generation = ?",
+            (now, workflow_id, int(expected_generation)),
+        )
+        if cur.rowcount != 1:  # pragma: no cover - same transaction as read
+            return None
+    recompute_ready(conn)
+    return get_workflow(conn, workflow_id)
+
+
+def get_terminal_intent(
+    conn: sqlite3.Connection, task_id: str, run_id: int
+) -> Optional[TerminalIntent]:
+    row = conn.execute(
+        "SELECT * FROM task_terminal_intents WHERE task_id = ? AND run_id = ?",
+        (task_id, int(run_id)),
+    ).fetchone()
+    return TerminalIntent.from_row(row) if row is not None else None
+
+
+def request_terminal_intent(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    expected_run_id: int,
+    outcome: str,
+    payload: dict,
+) -> Optional[TerminalIntent]:
+    """Persist a terminal request while leaving its task/run running."""
+    if outcome not in {"completed", "blocked"}:
+        raise ValueError("terminal intent outcome must be completed or blocked")
+    if not isinstance(payload, dict):
+        raise ValueError("terminal intent payload must be an object")
+    payload_json = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    run_id = int(expected_run_id)
+    now = int(time.time())
+    with write_txn(conn):
+        row = conn.execute(
+            """
+            SELECT t.status AS task_status,
+                   t.current_run_id, t.claim_lock AS task_claim_lock,
+                   t.worker_pid AS task_worker_pid,
+                   t.worker_starttime_ticks AS task_worker_starttime_ticks,
+                   t.workflow_id, t.workflow_generation,
+                   r.status AS run_status, r.claim_lock AS run_claim_lock,
+                   r.worker_pid AS run_worker_pid,
+                   r.worker_starttime_ticks AS run_worker_starttime_ticks
+              FROM tasks t
+              LEFT JOIN task_runs r ON r.id = t.current_run_id
+             WHERE t.id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        identity = (
+            row["task_status"] == "running"
+            and row["current_run_id"] is not None
+            and int(row["current_run_id"]) == run_id
+            and row["run_status"] == "running"
+            and row["task_claim_lock"]
+            and row["task_claim_lock"] == row["run_claim_lock"]
+            and row["task_worker_pid"] is not None
+            and row["task_worker_pid"] == row["run_worker_pid"]
+            and row["task_worker_starttime_ticks"] is not None
+            and row["task_worker_starttime_ticks"]
+            == row["run_worker_starttime_ticks"]
+        )
+        if not identity:
+            return None
+        existing = conn.execute(
+            "SELECT * FROM task_terminal_intents "
+            "WHERE task_id = ? AND run_id = ?",
+            (task_id, run_id),
+        ).fetchone()
+        if existing is not None:
+            if str(existing["outcome"]) != outcome:
+                raise ValueError("terminal intent outcome changed on replay")
+            if str(existing["payload"]) != payload_json:
+                raise ValueError("terminal intent payload changed on replay")
+            return TerminalIntent.from_row(existing)
+        conn.execute(
+            """
+            INSERT INTO task_terminal_intents (
+                task_id, run_id, workflow_id, workflow_generation,
+                outcome, payload, state, claim_lock,
+                worker_pid, worker_starttime_ticks, requested_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+            """,
+            (
+                task_id,
+                run_id,
+                row["workflow_id"],
+                row["workflow_generation"],
+                outcome,
+                payload_json,
+                row["task_claim_lock"],
+                int(row["task_worker_pid"]),
+                int(row["task_worker_starttime_ticks"]),
+                now,
+            ),
+        )
+        _append_event(
+            conn,
+            task_id,
+            "terminal_intent_requested",
+            {"outcome": outcome, "run_id": run_id},
+            run_id=run_id,
+        )
+    return get_terminal_intent(conn, task_id, run_id)
+
+
+def _discard_owned_terminal_staged_artifacts(
+    task_id: str, stored_paths: Iterable[str]
+) -> None:
+    """Best-effort unlink only inside this task's managed attachment directory."""
+    try:
+        attachment_root = task_attachments_dir(task_id).resolve(strict=False)
+    except OSError:
+        return
+    parent_dirs: set[Path] = set()
+    for raw_path in stored_paths:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            continue
+        try:
+            resolved = Path(raw_path).expanduser().resolve(strict=False)
+            if not resolved.is_relative_to(attachment_root):
+                continue
+            parent_dirs.add(resolved.parent)
+            resolved.unlink(missing_ok=True)
+        except OSError:
+            pass
+    for parent in sorted(parent_dirs, key=lambda path: len(path.parts), reverse=True):
+        while parent != attachment_root and parent.is_relative_to(attachment_root):
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+
+
+def request_completion_terminal_intent(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    expected_run_id: int,
+    result: Optional[str],
+    summary: Optional[str],
+    metadata: Optional[dict],
+    created_cards: Optional[Iterable[str]] = None,
+) -> Optional[TerminalIntent]:
+    """Run completion preflight/artifact preservation, then persist intent."""
+    task = get_task(conn, task_id)
+    if (
+        task is None
+        or task.status != "running"
+        or task.current_run_id != int(expected_run_id)
+        or task.worker_pid is None
+        or task.worker_starttime_ticks is None
+    ):
+        return None
+    if created_cards:
+        verified_cards, phantom_cards = _verify_created_cards(
+            conn, task_id, created_cards
+        )
+        if phantom_cards:
+            with write_txn(conn):
+                _append_event(
+                    conn,
+                    task_id,
+                    "completion_blocked_hallucination",
+                    {
+                        "phantom_cards": phantom_cards,
+                        "verified_cards": verified_cards,
+                        "summary_preview": (
+                            (summary or result or "").strip().splitlines()[0][:200]
+                            if (summary or result)
+                            else None
+                        ),
+                    },
+                    run_id=int(expected_run_id),
+                )
+            raise HallucinatedCardsError(phantom_cards, task_id)
+    else:
+        verified_cards = []
+    if isinstance(metadata, dict) and "_staged_artifacts" in metadata:
+        raise ValueError("metadata key _staged_artifacts is reserved for Kanban internals")
+    raw_request = {
+        "result": result,
+        "summary": summary if summary is not None else result,
+        "metadata": dict(metadata) if isinstance(metadata, dict) else metadata,
+        "verified_cards": verified_cards,
+    }
+    request_fingerprint = hashlib.sha256(
+        json.dumps(
+            raw_request,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    existing_intent = get_terminal_intent(conn, task_id, int(expected_run_id))
+    if existing_intent is not None:
+        if (
+            existing_intent.outcome == "completed"
+            and existing_intent.payload.get("request_fingerprint")
+            == request_fingerprint
+        ):
+            return existing_intent
+        raise ValueError("terminal intent payload changed on replay")
+
+    prepared_metadata = _merge_completion_prose_artifacts(
+        conn,
+        task_id,
+        dict(metadata) if isinstance(metadata, dict) else metadata,
+        summary=summary,
+        result=result,
+    )
+    if isinstance(prepared_metadata, dict):
+        _persist_scratch_completion_artifacts(
+            conn,
+            task_id,
+            prepared_metadata,
+            expected_run_id=int(expected_run_id),
+        )
+    payload = {
+        "result": result,
+        "summary": summary if summary is not None else result,
+        "metadata": prepared_metadata,
+        "verified_cards": verified_cards,
+        "request_fingerprint": request_fingerprint,
+    }
+    try:
+        intent = request_terminal_intent(
+            conn,
+            task_id,
+            expected_run_id=int(expected_run_id),
+            outcome="completed",
+            payload=payload,
+        )
+    except Exception:
+        if isinstance(prepared_metadata, dict):
+            _discard_owned_terminal_staged_artifacts(
+                task_id,
+                prepared_metadata.get("_staged_artifacts", []),
+            )
+        raise
+    if intent is None and isinstance(prepared_metadata, dict):
+        _discard_owned_terminal_staged_artifacts(
+            task_id,
+            prepared_metadata.get("_staged_artifacts", []),
+        )
+    return intent
+
+
+def reject_terminal_intent(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: int,
+    reason: str,
+) -> Optional[TerminalIntent]:
+    """Reject one pending intent and block its exact task/run attempt."""
+    run_id = int(run_id)
+    reason = str(reason).strip() or "terminal intent rejected"
+    now = int(time.time())
+    staged_artifacts: list[str] = []
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT * FROM task_terminal_intents WHERE task_id = ? AND run_id = ?",
+            (task_id, run_id),
+        ).fetchone()
+        if row is None:
+            return None
+        intent = TerminalIntent.from_row(row)
+        if intent.state == "rejected":
+            if intent.rejection_reason != reason:
+                raise ValueError("terminal rejection reason changed on replay")
+            return intent
+        if intent.state not in {"pending", "quiesced"}:
+            return None
+        raw_metadata = intent.payload.get("metadata")
+        if isinstance(raw_metadata, dict):
+            staged_artifacts = list(raw_metadata.get("_staged_artifacts", []))
+        rejected = conn.execute(
+            "UPDATE task_terminal_intents SET state = 'rejected', "
+            "rejection_reason = ?, finalized_at = ? "
+            "WHERE task_id = ? AND run_id = ? "
+            "AND state IN ('pending', 'quiesced') "
+            "AND claim_lock = ? AND worker_pid = ? "
+            "AND worker_starttime_ticks = ?",
+            (
+                reason,
+                now,
+                task_id,
+                run_id,
+                intent.claim_lock,
+                intent.worker_pid,
+                intent.worker_starttime_ticks,
+            ),
+        )
+        task_update = conn.execute(
+            "UPDATE tasks SET status = 'blocked', block_kind = 'needs_input', "
+            "result = ?, claim_lock = NULL, claim_expires = NULL, "
+            "worker_pid = NULL, worker_starttime_ticks = NULL "
+            "WHERE id = ? AND status = 'running' AND current_run_id = ? "
+            "AND claim_lock = ? AND worker_pid = ? "
+            "AND worker_starttime_ticks = ?",
+            (
+                reason,
+                task_id,
+                run_id,
+                intent.claim_lock,
+                intent.worker_pid,
+                intent.worker_starttime_ticks,
+            ),
+        )
+        run_update = conn.execute(
+            "UPDATE task_runs SET status = 'blocked', outcome = 'blocked', "
+            "error = ?, ended_at = ?, claim_lock = NULL, claim_expires = NULL, "
+            "worker_pid = NULL, worker_starttime_ticks = NULL "
+            "WHERE id = ? AND task_id = ? AND status = 'running' "
+            "AND claim_lock = ? AND worker_pid = ? "
+            "AND worker_starttime_ticks = ?",
+            (
+                reason,
+                now,
+                run_id,
+                task_id,
+                intent.claim_lock,
+                intent.worker_pid,
+                intent.worker_starttime_ticks,
+            ),
+        )
+        if (
+            rejected.rowcount != 1
+            or task_update.rowcount != 1
+            or run_update.rowcount != 1
+        ):
+            raise RuntimeError("terminal rejection lost exact-attempt CAS")
+        _append_event(
+            conn,
+            task_id,
+            "terminal_intent_rejected",
+            {"run_id": run_id, "reason": reason},
+            run_id=run_id,
+        )
+    _discard_owned_terminal_staged_artifacts(task_id, staged_artifacts)
+    return get_terminal_intent(conn, task_id, run_id)
+
+
+def mark_terminal_intent_quiesced(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: int,
+    worker_pid: int,
+    worker_starttime_ticks: int,
+) -> Optional[TerminalIntent]:
+    """CAS a pending intent after the caller verified OS process quiescence."""
+    run_id = int(run_id)
+    worker_pid = int(worker_pid)
+    worker_starttime_ticks = int(worker_starttime_ticks)
+    now = int(time.time())
+    with write_txn(conn):
+        cur = conn.execute(
+            """
+            UPDATE task_terminal_intents AS i
+               SET state = 'quiesced', quiesced_at = ?
+             WHERE i.task_id = ? AND i.run_id = ? AND i.state = 'pending'
+               AND i.worker_pid = ? AND i.worker_starttime_ticks = ?
+               AND EXISTS (
+                   SELECT 1
+                     FROM tasks t
+                     JOIN task_runs r ON r.id = t.current_run_id
+                    WHERE t.id = i.task_id
+                      AND t.status = 'running'
+                      AND t.current_run_id = i.run_id
+                      AND r.status = 'running'
+                      AND t.claim_lock = i.claim_lock
+                      AND r.claim_lock = i.claim_lock
+                      AND t.worker_pid = i.worker_pid
+                      AND r.worker_pid = i.worker_pid
+                      AND t.worker_starttime_ticks = i.worker_starttime_ticks
+                      AND r.worker_starttime_ticks = i.worker_starttime_ticks
+               )
+            """,
+            (now, task_id, run_id, worker_pid, worker_starttime_ticks),
+        )
+        if cur.rowcount == 1:
+            _append_event(
+                conn,
+                task_id,
+                "terminal_intent_quiesced",
+                {"run_id": run_id},
+                run_id=run_id,
+            )
+        else:
+            existing = conn.execute(
+                "SELECT * FROM task_terminal_intents "
+                "WHERE task_id = ? AND run_id = ? "
+                "AND worker_pid = ? AND worker_starttime_ticks = ?",
+                (task_id, run_id, worker_pid, worker_starttime_ticks),
+            ).fetchone()
+            if existing is None or existing["state"] != "quiesced":
+                return None
+            return TerminalIntent.from_row(existing)
+    return get_terminal_intent(conn, task_id, run_id)
+
+
+def _finalize_blocked_terminal_intent_locked(
+    conn: sqlite3.Connection,
+    intent: TerminalIntent,
+    *,
+    now: int,
+) -> Optional[TerminalIntent]:
+    """Finalize a blocked intent inside the caller's write transaction."""
+    reason = str(intent.payload.get("reason") or "").strip() or None
+    kind = intent.payload.get("kind")
+    if kind is not None:
+        kind = str(kind)
+    if kind is not None and kind not in VALID_BLOCK_KINDS:
+        raise ValueError(
+            f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None"
+        )
+    task_row = conn.execute(
+        "SELECT block_kind, block_recurrences FROM tasks WHERE id = ?",
+        (intent.task_id,),
+    ).fetchone()
+    if task_row is None:
+        return None
+    previous_kind = task_row["block_kind"]
+    previous_recurrences = int(task_row["block_recurrences"] or 0)
+    if kind == "dependency":
+        routed_to = "todo"
+        recurrences = previous_recurrences
+        event_kind = "dependency_wait"
+    else:
+        recurrences = previous_recurrences + 1 if previous_kind == kind else 1
+        if recurrences >= BLOCK_RECURRENCE_LIMIT:
+            routed_to = "triage"
+            event_kind = "block_loop_detected"
+        else:
+            routed_to = "blocked"
+            event_kind = "blocked"
+    task_cur = conn.execute(
+        """
+        UPDATE tasks
+           SET status = ?, claim_lock = NULL, claim_expires = NULL,
+               worker_pid = NULL, worker_starttime_ticks = NULL,
+               current_run_id = NULL, last_heartbeat_at = NULL,
+               block_kind = ?, block_recurrences = ?
+         WHERE id = ? AND status = 'running' AND current_run_id = ?
+           AND claim_lock = ? AND worker_pid = ?
+           AND worker_starttime_ticks = ?
+        """,
+        (
+            routed_to,
+            kind,
+            recurrences,
+            intent.task_id,
+            intent.run_id,
+            intent.claim_lock,
+            intent.worker_pid,
+            intent.worker_starttime_ticks,
+        ),
+    )
+    if task_cur.rowcount != 1:
+        return None
+    metadata = intent.payload.get("metadata")
+    metadata_json = (
+        json.dumps(metadata, ensure_ascii=False, sort_keys=True)
+        if metadata is not None
+        else None
+    )
+    run_cur = conn.execute(
+        """
+        UPDATE task_runs
+           SET status = 'blocked', outcome = 'blocked', summary = ?,
+               metadata = ?, error = NULL, ended_at = ?,
+               claim_lock = NULL, claim_expires = NULL,
+               worker_pid = NULL, worker_starttime_ticks = NULL
+         WHERE id = ? AND task_id = ? AND status = 'running'
+           AND claim_lock = ? AND worker_pid = ?
+           AND worker_starttime_ticks = ?
+        """,
+        (
+            reason,
+            metadata_json,
+            now,
+            intent.run_id,
+            intent.task_id,
+            intent.claim_lock,
+            intent.worker_pid,
+            intent.worker_starttime_ticks,
+        ),
+    )
+    if run_cur.rowcount != 1:
+        raise RuntimeError("blocked terminal finalizer task/run CAS diverged")
+    intent_cur = conn.execute(
+        "UPDATE task_terminal_intents "
+        "SET state = 'finalized', finalized_at = ? "
+        "WHERE task_id = ? AND run_id = ? AND state = 'quiesced'",
+        (now, intent.task_id, intent.run_id),
+    )
+    if intent_cur.rowcount != 1:
+        raise RuntimeError("blocked terminal finalizer intent CAS diverged")
+    payload = {"reason": reason, "kind": kind, "recurrences": recurrences}
+    if event_kind == "block_loop_detected":
+        payload["limit"] = BLOCK_RECURRENCE_LIMIT
+    _append_event(
+        conn,
+        intent.task_id,
+        event_kind,
+        payload,
+        run_id=intent.run_id,
+    )
+    return get_terminal_intent(conn, intent.task_id, intent.run_id)
+
+
+def finalize_terminal_intent(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: int,
+) -> Optional[TerminalIntent]:
+    """Finalize one quiesced intent with an exact task/run identity CAS."""
+    run_id = int(run_id)
+    now = int(time.time())
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT * FROM task_terminal_intents "
+            "WHERE task_id = ? AND run_id = ?",
+            (task_id, run_id),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["state"] == "finalized":
+            return TerminalIntent.from_row(row)
+        if row["state"] != "quiesced":
+            return None
+        intent = TerminalIntent.from_row(row)
+        if intent.outcome == "blocked":
+            return _finalize_blocked_terminal_intent_locked(
+                conn, intent, now=now
+            )
+        if intent.outcome != "completed":  # pragma: no cover - schema CHECK
+            raise ValueError(f"unsupported terminal outcome {intent.outcome!r}")
+        summary = str(intent.payload.get("summary") or "").strip()
+        raw_metadata = intent.payload.get("metadata")
+        metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else raw_metadata
+        staged_artifacts = (
+            list(metadata.pop("_staged_artifacts", []))
+            if isinstance(metadata, dict)
+            else []
+        )
+        verified_cards = intent.payload.get("verified_cards") or []
+        metadata_json = (
+            json.dumps(metadata, ensure_ascii=False, sort_keys=True)
+            if metadata is not None
+            else None
+        )
+        task_cur = conn.execute(
+            """
+            UPDATE tasks
+               SET status = 'done', completed_at = ?, result = ?,
+                   claim_lock = NULL, claim_expires = NULL,
+                   worker_pid = NULL, worker_starttime_ticks = NULL,
+                   current_run_id = NULL, last_heartbeat_at = NULL,
+                   consecutive_failures = 0, last_failure_error = NULL
+             WHERE id = ? AND status = 'running' AND current_run_id = ?
+               AND claim_lock = ? AND worker_pid = ?
+               AND worker_starttime_ticks = ?
+            """,
+            (
+                now,
+                summary,
+                task_id,
+                run_id,
+                intent.claim_lock,
+                intent.worker_pid,
+                intent.worker_starttime_ticks,
+            ),
+        )
+        if task_cur.rowcount != 1:
+            return None
+        for stored_path in staged_artifacts:
+            path = Path(stored_path)
+            _insert_completion_attachment(
+                conn,
+                task_id,
+                filename=path.name,
+                stored_path=str(path),
+                size=path.stat().st_size,
+                created_at=now,
+            )
+        run_cur = conn.execute(
+            """
+            UPDATE task_runs
+               SET status = 'completed', outcome = 'completed',
+                   summary = ?, metadata = ?, error = NULL, ended_at = ?,
+                   claim_lock = NULL, claim_expires = NULL,
+                   worker_pid = NULL, worker_starttime_ticks = NULL
+             WHERE id = ? AND task_id = ? AND status = 'running'
+               AND claim_lock = ? AND worker_pid = ?
+               AND worker_starttime_ticks = ?
+            """,
+            (
+                summary,
+                metadata_json,
+                now,
+                run_id,
+                task_id,
+                intent.claim_lock,
+                intent.worker_pid,
+                intent.worker_starttime_ticks,
+            ),
+        )
+        if run_cur.rowcount != 1:
+            raise RuntimeError("terminal finalizer task/run CAS diverged")
+        intent_cur = conn.execute(
+            "UPDATE task_terminal_intents "
+            "SET state = 'finalized', finalized_at = ? "
+            "WHERE task_id = ? AND run_id = ? AND state = 'quiesced'",
+            (now, task_id, run_id),
+        )
+        if intent_cur.rowcount != 1:
+            raise RuntimeError("terminal finalizer intent CAS diverged")
+        completed_payload: dict[str, Any] = {
+            "result_len": len(str(intent.payload.get("result") or "")),
+            "summary": summary.splitlines()[0][:400] if summary else None,
+        }
+        if verified_cards:
+            completed_payload["verified_cards"] = list(verified_cards)
+        if isinstance(metadata, dict) and isinstance(metadata.get("artifacts"), list):
+            completed_payload["artifacts"] = list(metadata["artifacts"])
+        _append_event(
+            conn,
+            task_id,
+            "completed",
+            completed_payload,
+            run_id=run_id,
+        )
+    recompute_ready(conn)
+    return get_terminal_intent(conn, task_id, run_id)
+
+
 def _claimer_id() -> str:
     """Return a ``host:pid`` string that identifies this claimer."""
     import socket
@@ -2840,6 +3832,10 @@ def create_task(
     goal_mode: bool = False,
     goal_max_turns: Optional[int] = None,
     initial_status: str = "running",
+    workflow_id: Optional[str] = None,
+    workflow_generation: Optional[int] = None,
+    workflow_template_id: Optional[str] = None,
+    current_step_key: Optional[str] = None,
     session_id: Optional[str] = None,
     board: Optional[str] = None,
     project_id: Optional[str] = None,
@@ -2899,6 +3895,31 @@ def create_task(
         branch_name = str(branch_name).strip() or None
     if branch_name and workspace_kind != "worktree":
         raise ValueError("branch_name is only valid for worktree workspaces")
+
+    workflow: Optional[Workflow] = None
+    if workflow_id is not None:
+        workflow_id = str(workflow_id).strip() or None
+    if workflow_id:
+        workflow = get_workflow(conn, workflow_id)
+        if workflow is None:
+            raise ValueError(f"unknown workflow {workflow_id}")
+        if workflow_generation is None:
+            workflow_generation = workflow.generation
+        elif int(workflow_generation) != workflow.generation:
+            raise ValueError(
+                f"workflow generation mismatch for {workflow_id}: "
+                f"expected {workflow.generation}, got {workflow_generation}"
+            )
+        workflow_generation = int(workflow_generation)
+        if workflow_template_id and workflow_template_id != workflow.template_id:
+            raise ValueError("workflow_template_id does not match workflow")
+        workflow_template_id = workflow.template_id
+    elif workflow_generation is not None:
+        raise ValueError("workflow_generation requires workflow_id")
+    workflow_template_id = (
+        str(workflow_template_id).strip() if workflow_template_id else None
+    )
+    current_step_key = str(current_step_key).strip() if current_step_key else None
 
     # Resolve an optional first-class Project link. A project-linked task is
     # anchored to the project's primary repo as a git worktree, so its branch
@@ -3109,6 +4130,12 @@ def create_task(
                     missing = _find_missing_parents(conn, parents)
                     if missing:
                         raise ValueError(f"unknown parent task(s): {', '.join(missing)}")
+                if (
+                    workflow is not None
+                    and workflow.state != "active"
+                    and task_status == "ready"
+                ):
+                    task_status = "todo"
 
                 # Project-linked worktree: a fresh worktree dir under the repo
                 # plus a deterministic branch (project slug + task id). Together
@@ -3136,8 +4163,11 @@ def create_task(
                         branch_name, project_id, tenant, idempotency_key,
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
-                        goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns,
+                        workflow_id, workflow_generation,
+                        workflow_template_id, current_step_key,
+                        session_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -3161,6 +4191,10 @@ def create_task(
                         provider_override,
                         1 if goal_mode else 0,
                         int(goal_max_turns) if goal_max_turns is not None else None,
+                        workflow_id,
+                        workflow_generation,
+                        workflow_template_id,
+                        current_step_key,
                         session_id,
                     ),
                 )
@@ -3182,6 +4216,10 @@ def create_task(
                         "workspace_path": workspace_path,
                         "branch_name": branch_name,
                         "project_id": project_id,
+                        "workflow_id": workflow_id,
+                        "workflow_generation": workflow_generation,
+                        "workflow_template_id": workflow_template_id,
+                        "current_step_key": current_step_key,
                         "skills": list(skills_list) if skills_list else None,
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
@@ -3985,6 +5023,24 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     return bool(row) and row["kind"] == "blocked"
 
 
+def _workflow_generation_is_active(
+    conn: sqlite3.Connection,
+    workflow_id: Optional[str],
+    workflow_generation: Optional[int],
+) -> bool:
+    """Fail closed for workflow tasks unless the exact generation is active."""
+    if not workflow_id:
+        return True
+    if workflow_generation is None:
+        return False
+    row = conn.execute(
+        "SELECT state, generation FROM workflows WHERE id = ?", (workflow_id,)
+    ).fetchone()
+    return bool(row) and row["state"] == "active" and int(row["generation"]) == int(
+        workflow_generation
+    )
+
+
 def recompute_ready(
     conn: sqlite3.Connection, failure_limit: int = None,
 ) -> int:
@@ -4021,12 +5077,17 @@ def recompute_ready(
     promoted = 0
     with write_txn(conn):
         todo_rows = conn.execute(
-            "SELECT id, status, consecutive_failures, max_retries "
+            "SELECT id, status, consecutive_failures, max_retries, "
+            "       workflow_id, workflow_generation "
             "FROM tasks WHERE status IN ('todo', 'blocked')"
         ).fetchall()
         for row in todo_rows:
             task_id = row["id"]
             cur_status = row["status"]
+            if not _workflow_generation_is_active(
+                conn, row["workflow_id"], row["workflow_generation"]
+            ):
+                continue
             if cur_status == "blocked" and _has_sticky_block(conn, task_id):
                 # Worker / operator asked for human review — do not
                 # silently auto-recover.  ``unblock_task`` is the only
@@ -4092,6 +5153,14 @@ def claim_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        gate = conn.execute(
+            "SELECT workflow_id, workflow_generation FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if gate is None or not _workflow_generation_is_active(
+            conn, gate["workflow_id"], gate["workflow_generation"]
+        ):
+            return None
         # Structural invariant: never transition ready -> running while any
         # parent is not yet 'done'. This is the single enforcement point
         # regardless of which writer (create_task, link_tasks, unblock_task,
@@ -4153,24 +5222,27 @@ def claim_task(
         if cur.rowcount != 1:
             return None
         # Look up the current task row so we can populate the run with
-        # its assignee / step / runtime cap.
+        # its assignee / step / workflow generation / runtime cap.
         trow = conn.execute(
-            "SELECT assignee, max_runtime_seconds, current_step_key "
+            "SELECT assignee, max_runtime_seconds, current_step_key, "
+            "       workflow_id, workflow_generation "
             "FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         run_cur = conn.execute(
             """
             INSERT INTO task_runs (
-                task_id, profile, step_key, status,
-                claim_lock, claim_expires, max_runtime_seconds,
+                task_id, profile, step_key, workflow_id, workflow_generation,
+                status, claim_lock, claim_expires, max_runtime_seconds,
                 started_at
-            ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)
             """,
             (
                 task_id,
                 trow["assignee"] if trow else None,
                 trow["current_step_key"] if trow else None,
+                trow["workflow_id"] if trow else None,
+                trow["workflow_generation"] if trow else None,
                 lock,
                 expires,
                 trow["max_runtime_seconds"] if trow else None,
@@ -4221,6 +5293,14 @@ def claim_review_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        gate = conn.execute(
+            "SELECT workflow_id, workflow_generation FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if gate is None or not _workflow_generation_is_active(
+            conn, gate["workflow_id"], gate["workflow_generation"]
+        ):
+            return None
         cur = conn.execute(
             """
             UPDATE tasks
@@ -4237,22 +5317,25 @@ def claim_review_task(
         if cur.rowcount != 1:
             return None
         trow = conn.execute(
-            "SELECT assignee, max_runtime_seconds, current_step_key "
+            "SELECT assignee, max_runtime_seconds, current_step_key, "
+            "       workflow_id, workflow_generation "
             "FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         run_cur = conn.execute(
             """
             INSERT INTO task_runs (
-                task_id, profile, step_key, status,
-                claim_lock, claim_expires, max_runtime_seconds,
+                task_id, profile, step_key, workflow_id, workflow_generation,
+                status, claim_lock, claim_expires, max_runtime_seconds,
                 started_at
-            ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)
             """,
             (
                 task_id,
                 trow["assignee"] if trow else None,
                 trow["current_step_key"] if trow else None,
+                trow["workflow_id"] if trow else None,
+                trow["workflow_generation"] if trow else None,
                 lock,
                 expires,
                 trow["max_runtime_seconds"] if trow else None,
@@ -4341,7 +5424,10 @@ def release_stale_claims(
         "SELECT id, claim_lock, worker_pid, claim_expires, last_heartbeat_at "
         "FROM tasks "
         "WHERE status = 'running' AND claim_expires IS NOT NULL "
-        "  AND claim_expires < ?",
+        "  AND claim_expires < ? "
+        "  AND NOT EXISTS (SELECT 1 FROM task_terminal_intents i "
+        "                  WHERE i.task_id = tasks.id "
+        "                    AND i.state IN ('pending', 'quiesced'))",
         (now,),
     ).fetchall()
     for row in stale:
@@ -4412,9 +5498,13 @@ def release_stale_claims(
         with write_txn(conn):
             cur = conn.execute(
                 "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL "
+                "claim_expires = NULL, worker_pid = NULL, "
+                "worker_starttime_ticks = NULL "
                 "WHERE id = ? AND status = 'running' AND claim_lock IS ? "
-                "AND claim_expires IS NOT NULL AND claim_expires < ?",
+                "AND claim_expires IS NOT NULL AND claim_expires < ? "
+                "AND NOT EXISTS (SELECT 1 FROM task_terminal_intents i "
+                "                WHERE i.task_id = tasks.id "
+                "                  AND i.state IN ('pending', 'quiesced'))",
                 (row["id"], row["claim_lock"], now),
             )
             if cur.rowcount != 1:
@@ -4753,6 +5843,8 @@ def complete_task(
     else:
         verified_cards = []
 
+    if isinstance(metadata, dict) and "_staged_artifacts" in metadata:
+        raise ValueError("metadata key _staged_artifacts is reserved for Kanban internals")
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
     )
@@ -4795,7 +5887,14 @@ def complete_task(
         if cur.rowcount != 1:
             return False
         if isinstance(metadata, dict):
-            _persist_scratch_completion_artifacts(conn, task_id, metadata)
+            _persist_scratch_completion_artifacts(
+                conn,
+                task_id,
+                metadata,
+                expected_run_id=(
+                    int(expected_run_id) if expected_run_id is not None else 0
+                ),
+            )
             for stored_path in metadata.pop("_staged_artifacts", []):
                 path = Path(stored_path)
                 _insert_completion_attachment(
@@ -4952,6 +6051,8 @@ def _persist_scratch_completion_artifacts(
     conn: sqlite3.Connection,
     task_id: str,
     metadata: dict,
+    *,
+    expected_run_id: int,
 ) -> None:
     """Copy scratch-workspace completion artifacts before cleanup removes them."""
     raw_artifacts = metadata.get("artifacts")
@@ -4976,20 +6077,40 @@ def _persist_scratch_completion_artifacts(
         return
 
     attachment_dir = task_attachments_dir(task_id, board=board)
+    attempt_dir = attachment_dir / f".run-{int(expected_run_id)}"
     persisted: list[str] = []
     used_destinations: set[Path] = set()
     changed = False
 
     def _discard_copies() -> None:
+        parent_dirs = {copied.parent for copied in used_destinations}
         for copied in used_destinations:
             try:
                 copied.unlink(missing_ok=True)
             except OSError:
                 pass
+        directories = sorted(
+            parent_dirs | {attempt_dir, attachment_dir},
+            key=lambda path: len(path.parts),
+            reverse=True,
+        )
+        for directory in directories:
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+
+    def _same_content(left: Path, right: Path) -> bool:
         try:
-            attachment_dir.rmdir()
+            if left.stat().st_size != right.stat().st_size:
+                return False
+            with left.open("rb") as left_file, right.open("rb") as right_file:
+                return (
+                    hashlib.file_digest(left_file, "sha256").digest()
+                    == hashlib.file_digest(right_file, "sha256").digest()
+                )
         except OSError:
-            pass
+            return False
 
     for item in raw_artifacts:
         artifact = str(item).strip() if isinstance(item, str) else ""
@@ -5022,8 +6143,24 @@ def _persist_scratch_completion_artifacts(
 
         dest: Optional[Path] = None
         try:
-            attachment_dir.mkdir(parents=True, exist_ok=True)
-            dest = _unique_attachment_path(attachment_dir, resolved_src.name, used_destinations)
+            if int(expected_run_id) <= 0:
+                attachment_dir.mkdir(parents=True, exist_ok=True)
+                dest = _unique_attachment_path(
+                    attachment_dir, resolved_src.name, used_destinations
+                )
+            else:
+                source_key = hashlib.sha256(
+                    str(resolved_src).encode("utf-8")
+                ).hexdigest()[:16]
+                dest = attempt_dir / source_key / resolved_src.name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.exists():
+                    if dest.is_file() and _same_content(resolved_src, dest):
+                        used_destinations.add(dest)
+                        persisted.append(str(dest.resolve()))
+                        changed = True
+                        continue
+                    dest.unlink(missing_ok=True)
             with resolved_src.open("rb") as source_file, dest.open("xb") as destination_file:
                 copied = 0
                 while chunk := source_file.read(1024 * 1024):
@@ -5052,9 +6189,9 @@ def _persist_scratch_completion_artifacts(
 
     if changed:
         metadata["artifacts"] = persisted
-        metadata["_staged_artifacts"] = [
-            path for path in persisted if path.startswith(str(attachment_dir.resolve()))
-        ]
+        metadata["_staged_artifacts"] = sorted(
+            str(path.resolve()) for path in used_destinations
+        )
 
 
 def _insert_completion_attachment(
@@ -6676,6 +7813,8 @@ class DispatchResult:
     subsequent tick when the assignee has capacity. Separate bucket so
     telemetry / dashboards can show "this profile is busy" vs
     "task is genuinely stuck"."""
+    terminal_finalized: list[str] = field(default_factory=list)
+    """Task ids finalized from durable terminal intents after process quiescence."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -6867,6 +8006,54 @@ def _pid_alive(pid: Optional[int]) -> bool:
         except (OSError, subprocess.SubprocessError, TimeoutError):
             # If the secondary probe fails, keep the kill(0) answer.
             pass
+    return True
+
+
+def _terminal_worker_identity_status(
+    worker_pid: int, worker_starttime_ticks: int
+) -> tuple[str, Optional[int]]:
+    """Return active/gone/reused/unknown for an exact Linux process identity."""
+    if sys.platform != "linux":
+        return "unknown", None
+    try:
+        current_start = _read_proc_starttime_ticks(int(worker_pid))
+    except ProcessLookupError:
+        return "gone", None
+    except (OSError, ValueError, RuntimeError):
+        return "unknown", None
+    if int(current_start) != int(worker_starttime_ticks):
+        return "reused", int(current_start)
+    return "active", int(current_start)
+
+
+def _process_group_quiesced(worker_pid: int, worker_starttime_ticks: int) -> bool:
+    """Return True only when the exact Linux leader and process group are gone."""
+    identity_state, _ = _terminal_worker_identity_status(
+        worker_pid, worker_starttime_ticks
+    )
+    if identity_state in {"active", "reused", "unknown"}:
+        return False
+    worker_pid = int(worker_pid)
+    try:
+        proc_entries = Path("/proc").iterdir()
+    except OSError:
+        return False
+    for entry in proc_entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="utf-8")
+            close_paren = raw.rfind(")")
+            if close_paren < 0:
+                continue
+            fields = raw[close_paren + 2 :].split()
+            # fields[0]=state (field 3), fields[2]=process group (field 5).
+            if len(fields) > 2 and int(fields[2]) == worker_pid:
+                return False
+        except PermissionError:
+            return False
+        except (FileNotFoundError, ProcessLookupError, ValueError, OSError):
+            continue
     return True
 
 
@@ -7070,7 +8257,10 @@ def enforce_max_runtime(
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
         "WHERE t.status = 'running' AND t.max_runtime_seconds IS NOT NULL "
         "  AND COALESCE(r.started_at, t.started_at) IS NOT NULL "
-        "  AND t.worker_pid IS NOT NULL"
+        "  AND t.worker_pid IS NOT NULL "
+        "  AND NOT EXISTS (SELECT 1 FROM task_terminal_intents i "
+        "                  WHERE i.task_id = t.id "
+        "                    AND i.state IN ('pending', 'quiesced'))"
     ).fetchall()
     for row in rows:
         lock = row["claim_lock"] or ""
@@ -7202,7 +8392,10 @@ def detect_stale_running(
         "       COALESCE(r.started_at, t.started_at) AS active_started_at "
         "FROM tasks t "
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
-        "WHERE t.status = 'running'"
+        "WHERE t.status = 'running' "
+        "  AND NOT EXISTS (SELECT 1 FROM task_terminal_intents i "
+        "                  WHERE i.task_id = t.id "
+        "                    AND i.state IN ('pending', 'quiesced'))"
     ).fetchall()
 
     for row in rows:
@@ -7320,6 +8513,7 @@ _PROTOCOL_VIOLATION_FAILURE_LIMIT = 3
 # few dozen rows (violations interleaved with neutral rate-limited requeues)
 # can only mean "way past the bound" anyway.
 _PROTOCOL_VIOLATION_SCAN_LIMIT = 50
+_TERMINAL_DRAIN_TERM_SECONDS = 30
 
 
 def _protocol_violation_streak(conn: sqlite3.Connection, task_id: str) -> int:
@@ -7372,6 +8566,150 @@ def _protocol_violation_streak(conn: sqlite3.Connection, task_id: str) -> int:
     return streak
 
 
+def _reject_reused_terminal_identity(
+    conn: sqlite3.Connection,
+    intent: TerminalIntent,
+    *,
+    current_starttime_ticks: int,
+    now: int,
+) -> bool:
+    """Quarantine an ambiguous terminal attempt without signaling a reused PID."""
+    reason = (
+        "worker PID identity changed before terminal quiescence: "
+        f"pid={intent.worker_pid} expected_start={intent.worker_starttime_ticks} "
+        f"current_start={int(current_starttime_ticks)}"
+    )
+    rejected = reject_terminal_intent(
+        conn,
+        intent.task_id,
+        run_id=intent.run_id,
+        reason=reason,
+    )
+    if rejected is None or rejected.state != "rejected":
+        return False
+    with write_txn(conn):
+        _append_event(
+            conn,
+            intent.task_id,
+            "terminal_intent_quarantined",
+            {
+                "pid": intent.worker_pid,
+                "expected_starttime_ticks": intent.worker_starttime_ticks,
+                "current_starttime_ticks": int(current_starttime_ticks),
+                "rejected_at": int(now),
+                "reason": reason,
+            },
+            run_id=intent.run_id,
+        )
+    return True
+
+
+def reconcile_terminal_intents(
+    conn: sqlite3.Connection,
+    *,
+    now: Optional[int] = None,
+    signal_group_fn=None,
+) -> list[str]:
+    """Finalize pending/quiesced terminal intents before crash handling.
+
+    ``signal_group_fn`` remains as a compatibility-only test seam. Production
+    never signals a numeric PGID without durable ownership proof.
+    """
+
+    now = int(time.time()) if now is None else int(now)
+    finalized_ids: list[str] = []
+    rows = conn.execute(
+        "SELECT * FROM task_terminal_intents "
+        "WHERE state IN ('pending', 'quiesced') ORDER BY requested_at, task_id"
+    ).fetchall()
+    for row in rows:
+        intent = TerminalIntent.from_row(row)
+        if intent.state == "pending":
+            identity_state, current_start = _terminal_worker_identity_status(
+                intent.worker_pid, intent.worker_starttime_ticks
+            )
+            if identity_state == "reused":
+                if current_start is not None:
+                    _reject_reused_terminal_identity(
+                        conn,
+                        intent,
+                        current_starttime_ticks=current_start,
+                        now=now,
+                    )
+                continue
+            if not _process_group_quiesced(
+                intent.worker_pid, intent.worker_starttime_ticks
+            ):
+                age = max(0, now - intent.requested_at)
+                if age >= _TERMINAL_DRAIN_TERM_SECONDS:
+                    reject_terminal_intent(
+                        conn,
+                        intent.task_id,
+                        run_id=intent.run_id,
+                        reason=(
+                            "terminal process group did not quiesce within the "
+                            "safe grace period; automatic group signaling is "
+                            "disabled because PGID ownership cannot be proven"
+                        ),
+                    )
+                continue
+            updated = mark_terminal_intent_quiesced(
+                conn,
+                intent.task_id,
+                run_id=intent.run_id,
+                worker_pid=intent.worker_pid,
+                worker_starttime_ticks=intent.worker_starttime_ticks,
+            )
+            if updated is None:
+                continue
+            intent = updated
+        if intent.state != "quiesced":
+            continue
+        try:
+            finalized = finalize_terminal_intent(
+                conn, intent.task_id, run_id=intent.run_id
+            )
+        except (OSError, ArtifactPreservationError, RuntimeError, ValueError) as exc:
+            reason = (
+                "terminal artifact finalization failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            reject_terminal_intent(
+                conn,
+                intent.task_id,
+                run_id=intent.run_id,
+                reason=reason,
+            )
+            continue
+        if finalized is None or finalized.state != "finalized":
+            continue
+        finalized_ids.append(intent.task_id)
+        task = get_task(conn, intent.task_id)
+        if finalized.outcome == "completed":
+            _cleanup_workspace(conn, intent.task_id)
+            _fire_kanban_lifecycle_hook(
+                "kanban_task_completed",
+                intent.task_id,
+                board=get_current_board(),
+                assignee=task.assignee if task else None,
+                run_id=intent.run_id,
+                summary=str(finalized.payload.get("summary") or "") or None,
+            )
+        else:
+            # Dependency blocks may be immediately promotable if their parents
+            # completed while the worker was draining. Sticky blocks remain so.
+            recompute_ready(conn)
+            _fire_kanban_lifecycle_hook(
+                "kanban_task_blocked",
+                intent.task_id,
+                board=get_current_board(),
+                assignee=task.assignee if task else None,
+                run_id=intent.run_id,
+                reason=str(finalized.payload.get("reason") or "") or None,
+            )
+    return finalized_ids
+
+
 def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     """Reclaim ``running`` tasks whose worker PID is no longer alive.
 
@@ -7420,6 +8758,13 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
             # Only check liveness for claims owned by this host.
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
+                continue
+            terminal_pending = conn.execute(
+                "SELECT 1 FROM task_terminal_intents "
+                "WHERE task_id = ? AND state IN ('pending', 'quiesced') LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            if terminal_pending is not None:
                 continue
             # Skip liveness check inside the launch-window grace period
             # so a freshly-spawned worker isn't reclaimed before its PID
@@ -7824,25 +9169,61 @@ def _record_spawn_failure(
     )
 
 
-def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int) -> None:
-    """Record the spawned child's pid + emit a ``spawned`` event.
+def _read_proc_starttime_ticks(pid: int) -> int:
+    """Read Linux process starttime (``/proc/<pid>/stat`` field 22)."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise ProcessLookupError(int(pid)) from exc
+    close_paren = raw.rfind(")")
+    if close_paren < 0:
+        raise RuntimeError(f"malformed /proc stat for pid {pid}")
+    fields = raw[close_paren + 2 :].split()
+    # fields[0] is stat field 3 (state), so field 22 is index 19.
+    if len(fields) <= 19:
+        raise RuntimeError(f"short /proc stat for pid {pid}")
+    return int(fields[19])
 
-    The event's payload carries the pid so a human reading ``hermes kanban
-    tail`` can correlate log lines with OS-level traces without opening
-    the drawer.
-    """
+
+def _set_worker_pid(
+    conn: sqlite3.Connection,
+    task_id: str,
+    pid: int,
+    *,
+    starttime_ticks: Optional[int] = None,
+) -> None:
+    """Record the spawned child's exact process identity + event."""
+    pid = int(pid)
+    starttime_ticks = (
+        _read_proc_starttime_ticks(pid)
+        if starttime_ticks is None
+        else int(starttime_ticks)
+    )
     with write_txn(conn):
-        conn.execute(
-            "UPDATE tasks SET worker_pid = ? WHERE id = ?",
-            (int(pid), task_id),
+        task_cur = conn.execute(
+            "UPDATE tasks SET worker_pid = ?, worker_starttime_ticks = ? "
+            "WHERE id = ? AND status = 'running'",
+            (pid, starttime_ticks, task_id),
         )
+        if task_cur.rowcount != 1:
+            raise RuntimeError(f"worker pid write lost task CAS for {task_id}")
         run_id = _current_run_id(conn, task_id)
-        if run_id is not None:
-            conn.execute(
-                "UPDATE task_runs SET worker_pid = ? WHERE id = ?",
-                (int(pid), run_id),
-            )
-        _append_event(conn, task_id, "spawned", {"pid": int(pid)}, run_id=run_id)
+        if run_id is None:
+            raise RuntimeError(f"worker pid write missing active run for {task_id}")
+        run_cur = conn.execute(
+            "UPDATE task_runs SET worker_pid = ?, worker_starttime_ticks = ? "
+            "WHERE id = ? AND status = 'running'",
+            (pid, starttime_ticks, run_id),
+        )
+        if run_cur.rowcount != 1:
+            raise RuntimeError(f"worker pid write lost run CAS for {task_id}")
+        _append_event(
+            conn,
+            task_id,
+            "spawned",
+            {"pid": pid, "starttime_ticks": starttime_ticks},
+            run_id=run_id,
+        )
 
 
 def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
@@ -8176,6 +9557,10 @@ def _dispatch_once_locked(
     reap_worker_zombies()
 
     result = DispatchResult()
+    # Terminal intents own the clean-exit path. Reconcile them before any
+    # stale/crash/timeout machinery can requeue the same exact attempt.
+    if not dry_run:
+        result.terminal_finalized = reconcile_terminal_intents(conn)
     result.reclaimed = release_stale_claims(conn)
     result.stale = detect_stale_running(
         conn, stale_timeout_seconds=stale_timeout_seconds,

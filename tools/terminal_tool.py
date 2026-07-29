@@ -2097,6 +2097,12 @@ def _resolve_command_cwd(
     return get_session_cwd(session_key) or default_cwd
 
 
+def _background_registry_task_id(effective_task_id: Optional[str]) -> str:
+    """Tag Kanban background processes with their durable card identity."""
+    kanban_task = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    return kanban_task or str(effective_task_id or "")
+
+
 def terminal_tool(
     command: str,
     background: bool = False,
@@ -2469,7 +2475,7 @@ def terminal_tool(
                     proc_session = process_registry.spawn_local(
                         command=command,
                         cwd=effective_cwd,
-                        task_id=effective_task_id,
+                        task_id=_background_registry_task_id(effective_task_id),
                         session_key=session_key,
                         env_vars=env.env if hasattr(env, 'env') else None,
                         use_pty=effective_pty,
@@ -2479,7 +2485,7 @@ def terminal_tool(
                         env=env,
                         command=command,
                         cwd=effective_cwd,
-                        task_id=effective_task_id,
+                        task_id=_background_registry_task_id(effective_task_id),
                         session_key=session_key,
                     )
 

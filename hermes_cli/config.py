@@ -3094,6 +3094,21 @@ DEFAULT_CONFIG = {
         # large bulk-load of triage tasks from spending a burst of aux
         # LLM calls in one tick. Excess tasks defer to the next tick.
         "auto_decompose_per_tick": 3,
+        # Durable exception supervision is a separate, fail-closed consumer of
+        # permanent task_events. It is off by default. The first safe rollout
+        # mode is shadow, which materializes delivery state but never claims,
+        # creates a review card, or ACKs an action.
+        "exception_supervisor_enabled": False,
+        "exception_supervisor_mode": "shadow",  # shadow | action
+        # Action mode requires an explicit profile assignee; an empty value
+        # disables action mode rather than falling back to the current profile.
+        "exception_supervisor_assignee": "",
+        "exception_supervisor_consumer_id": "",
+        "exception_supervisor_interval_seconds": 5,
+        "exception_supervisor_skills": [
+            "kanban-orchestrator",
+            "verification-before-completion",
+        ],
         # Stale detection: running tasks that have exceeded this many
         # seconds without a heartbeat (since ``last_heartbeat_at``) are
         # auto-reclaimed to ``ready`` on the next dispatcher tick. The

@@ -1,0 +1,688 @@
+"""Durable exception supervision backed by ``task_events``.
+
+``task_events`` remains the sole event truth.  This module stores only
+consumer delivery state (lease/retry/ACK/dead-letter) keyed by event id.
+"""
+from __future__ import annotations
+
+import sqlite3
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
+
+from hermes_cli import kanban_db as kb
+
+ACTION_KIND = "supervise_exception"
+EXCEPTION_EVENT_KINDS = (
+    # Retryable crash/timeout/protocol/spawn events remain dispatcher-owned.
+    # The breaker emits ``gave_up`` when their retry budget is exhausted.
+    "blocked",
+    "gave_up",
+    "block_loop_detected",
+    "terminal_postcommit_failed",
+)
+
+_EXPECTED_ACTION_COLUMN_SHAPE = (
+    ("consumer_id", "TEXT", 1, 1),
+    ("event_id", "INTEGER", 1, 2),
+    ("action_kind", "TEXT", 1, 3),
+    ("state", "TEXT", 1, 0),
+    ("attempts", "INTEGER", 1, 0),
+    ("max_attempts", "INTEGER", 1, 0),
+    ("lease_owner", "TEXT", 0, 0),
+    ("lease_expires", "INTEGER", 0, 0),
+    ("next_attempt_at", "INTEGER", 1, 0),
+    ("last_error", "TEXT", 0, 0),
+    ("created_at", "INTEGER", 1, 0),
+    ("updated_at", "INTEGER", 1, 0),
+    ("acked_at", "INTEGER", 0, 0),
+    ("action_task_id", "TEXT", 0, 0),
+    ("started_at", "INTEGER", 0, 0),
+    ("started_event_id", "INTEGER", 0, 0),
+)
+_EXPECTED_ACTION_INDEXES = {
+    "idx_task_event_actions_claim",
+    "idx_task_event_actions_lease",
+}
+
+
+@dataclass(frozen=True)
+class ExceptionAction:
+    consumer_id: str
+    event_id: int
+    action_kind: str
+    state: str
+    attempts: int
+    max_attempts: int
+    lease_owner: Optional[str]
+    lease_expires: Optional[int]
+    next_attempt_at: int
+    last_error: Optional[str]
+    created_at: int
+    updated_at: int
+    acked_at: Optional[int]
+    action_task_id: Optional[str]
+    started_at: Optional[int]
+    started_event_id: Optional[int]
+
+    @classmethod
+    def from_row(cls, row) -> "ExceptionAction":
+        return cls(
+            consumer_id=str(row["consumer_id"]),
+            event_id=int(row["event_id"]),
+            action_kind=str(row["action_kind"]),
+            state=str(row["state"]),
+            attempts=int(row["attempts"]),
+            max_attempts=int(row["max_attempts"]),
+            lease_owner=row["lease_owner"],
+            lease_expires=(
+                int(row["lease_expires"])
+                if row["lease_expires"] is not None
+                else None
+            ),
+            next_attempt_at=int(row["next_attempt_at"]),
+            last_error=row["last_error"],
+            created_at=int(row["created_at"]),
+            updated_at=int(row["updated_at"]),
+            acked_at=(int(row["acked_at"]) if row["acked_at"] is not None else None),
+            action_task_id=(
+                str(row["action_task_id"]) if row["action_task_id"] else None
+            ),
+            started_at=(
+                int(row["started_at"]) if row["started_at"] is not None else None
+            ),
+            started_event_id=(
+                int(row["started_event_id"])
+                if row["started_event_id"] is not None
+                else None
+            ),
+        )
+
+
+def ensure_supervisor_schema(conn) -> None:
+    """Fail closed unless canonical init/migration installed the exact shape."""
+    try:
+        columns = tuple(
+            (
+                str(row["name"]),
+                str(row["type"] or "").upper(),
+                int(row["notnull"]),
+                int(row["pk"]),
+            )
+            for row in conn.execute("PRAGMA table_info(task_event_actions)")
+        )
+        if columns != _EXPECTED_ACTION_COLUMN_SHAPE:
+            raise RuntimeError(
+                "kanban supervisor schema missing or malformed: "
+                f"expected {_EXPECTED_ACTION_COLUMN_SHAPE!r}, got {columns!r}"
+            )
+        indexes = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA index_list(task_event_actions)")
+        }
+        missing_indexes = _EXPECTED_ACTION_INDEXES - indexes
+        if missing_indexes:
+            raise RuntimeError(
+                "kanban supervisor schema missing required indexes: "
+                + ", ".join(sorted(missing_indexes))
+            )
+    except sqlite3.Error as exc:
+        raise RuntimeError(f"invalid exception supervisor schema: {exc}") from exc
+
+
+def _read_action(
+    conn, consumer_id: str, event_id: int, action_kind: str = ACTION_KIND
+) -> Optional[ExceptionAction]:
+    row = conn.execute(
+        "SELECT * FROM task_event_actions "
+        "WHERE consumer_id = ? AND event_id = ? AND action_kind = ?",
+        (consumer_id, int(event_id), action_kind),
+    ).fetchone()
+    return ExceptionAction.from_row(row) if row is not None else None
+
+
+def materialize_exception_actions(
+    conn,
+    *,
+    consumer_id: str,
+    now: Optional[int] = None,
+    max_attempts: int = 3,
+) -> int:
+    """Idempotently create delivery state for exception events."""
+    ensure_supervisor_schema(conn)
+    now = int(time.time()) if now is None else int(now)
+    max_attempts = max(1, int(max_attempts))
+    placeholders = ",".join("?" for _ in EXCEPTION_EVENT_KINDS)
+    before = conn.total_changes
+    with kb.write_txn(conn):
+        conn.execute(
+            f"""
+            INSERT OR IGNORE INTO task_event_actions(
+                consumer_id, event_id, action_kind, state, attempts,
+                max_attempts, next_attempt_at, created_at, updated_at
+            )
+            SELECT ?, e.id, ?, 'pending', 0, ?, 0, ?, ?
+              FROM task_events e
+             WHERE e.kind IN ({placeholders})
+             ORDER BY e.id
+            """,
+            (
+                consumer_id,
+                ACTION_KIND,
+                max_attempts,
+                now,
+                now,
+                *EXCEPTION_EVENT_KINDS,
+            ),
+        )
+    return int(conn.total_changes - before)
+
+
+def claim_exception_action(
+    conn,
+    *,
+    consumer_id: str,
+    lease_owner: str,
+    now: Optional[int] = None,
+    lease_seconds: int = 60,
+) -> Optional[ExceptionAction]:
+    """Lease one due action, reclaiming expired leases exactly once."""
+    ensure_supervisor_schema(conn)
+    now = int(time.time()) if now is None else int(now)
+    lease_seconds = max(1, int(lease_seconds))
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE task_event_actions SET state = 'dead_letter', "
+            "lease_owner = NULL, lease_expires = NULL, "
+            "last_error = 'lease expired at durable attempt limit', updated_at = ? "
+            "WHERE consumer_id = ? AND state = 'leased' "
+            "AND lease_expires IS NOT NULL AND lease_expires <= ? "
+            "AND attempts >= max_attempts",
+            (now, consumer_id, now),
+        )
+        conn.execute(
+            "UPDATE task_event_actions SET state = 'pending', lease_owner = NULL, "
+            "lease_expires = NULL, updated_at = ? "
+            "WHERE consumer_id = ? AND state = 'leased' "
+            "AND lease_expires IS NOT NULL AND lease_expires <= ? "
+            "AND attempts < max_attempts",
+            (now, consumer_id, now),
+        )
+        row = conn.execute(
+            "SELECT event_id, action_kind FROM task_event_actions "
+            "WHERE consumer_id = ? AND state = 'pending' "
+            "AND attempts < max_attempts "
+            "AND next_attempt_at <= ? ORDER BY event_id LIMIT 1",
+            (consumer_id, now),
+        ).fetchone()
+        if row is None:
+            return None
+        cur = conn.execute(
+            "UPDATE task_event_actions SET state = 'leased', attempts = attempts + 1, "
+            "lease_owner = ?, lease_expires = ?, started_at = NULL, "
+            "started_event_id = NULL, updated_at = ? "
+            "WHERE consumer_id = ? AND event_id = ? AND action_kind = ? "
+            "AND state = 'pending' AND attempts < max_attempts "
+            "AND next_attempt_at <= ?",
+            (
+                lease_owner,
+                now + lease_seconds,
+                now,
+                consumer_id,
+                int(row["event_id"]),
+                str(row["action_kind"]),
+                now,
+            ),
+        )
+        if cur.rowcount != 1:
+            return None
+        return _read_action(
+            conn, consumer_id, int(row["event_id"]), str(row["action_kind"])
+        )
+
+
+def _event_for_action(conn, action: ExceptionAction) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT id, task_id, kind, payload, created_at, run_id "
+        "FROM task_events WHERE id = ?",
+        (action.event_id,),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError(f"task event {action.event_id} disappeared")
+    return {key: row[key] for key in row.keys()}
+
+
+def _finish_action(
+    conn,
+    action: ExceptionAction,
+    *,
+    state: str,
+    now: int,
+    error: Optional[str] = None,
+    next_attempt_at: int = 0,
+) -> ExceptionAction:
+    with kb.write_txn(conn):
+        cur = conn.execute(
+            "UPDATE task_event_actions SET state = ?, lease_owner = NULL, "
+            "lease_expires = NULL, next_attempt_at = ?, last_error = ?, "
+            "updated_at = ?, acked_at = ? "
+            "WHERE consumer_id = ? AND event_id = ? AND action_kind = ? "
+            "AND state = 'leased' AND lease_owner = ? "
+            "AND attempts = ? AND lease_expires IS ?",
+            (
+                state,
+                int(next_attempt_at),
+                error,
+                now,
+                now if state == "acked" else None,
+                action.consumer_id,
+                action.event_id,
+                action.action_kind,
+                action.lease_owner,
+                action.attempts,
+                action.lease_expires,
+            ),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError("exception action lease lost before ACK/NACK")
+    updated = _read_action(
+        conn, action.consumer_id, action.event_id, action.action_kind
+    )
+    if updated is None:  # pragma: no cover - PK invariant
+        raise RuntimeError("exception action vanished after update")
+    return updated
+
+
+def _bind_action_task(
+    conn,
+    action: ExceptionAction,
+    *,
+    action_task_id: str,
+    now: int,
+) -> ExceptionAction:
+    """Bind a claimed delivery to one idempotent review card without ACKing it."""
+    task_id = str(action_task_id or "").strip()
+    if not task_id:
+        raise RuntimeError("exception supervisor handler returned an empty task id")
+    with kb.write_txn(conn):
+        cur = conn.execute(
+            "UPDATE task_event_actions SET action_task_id = ?, last_error = NULL, "
+            "updated_at = ? WHERE consumer_id = ? AND event_id = ? "
+            "AND action_kind = ? AND state = 'leased' AND lease_owner = ? "
+            "AND attempts = ? AND lease_expires IS ? "
+            "AND (action_task_id IS NULL OR action_task_id = ?)",
+            (
+                task_id,
+                now,
+                action.consumer_id,
+                action.event_id,
+                action.action_kind,
+                action.lease_owner,
+                action.attempts,
+                action.lease_expires,
+                task_id,
+            ),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError("exception action lease/card binding was lost")
+    updated = _read_action(
+        conn, action.consumer_id, action.event_id, action.action_kind
+    )
+    if updated is None:  # pragma: no cover - PK invariant
+        raise RuntimeError("exception action vanished after card binding")
+    return updated
+
+
+def mark_supervision_started(
+    conn,
+    *,
+    action_task_id: str,
+    now: Optional[int] = None,
+) -> bool:
+    """Record that the exact review-card worker performed a fresh context read."""
+    task_id = str(action_task_id or "").strip()
+    if not task_id:
+        return False
+    now = int(time.time()) if now is None else int(now)
+    with kb.write_txn(conn):
+        rows = conn.execute(
+            "SELECT consumer_id, event_id, action_kind FROM task_event_actions "
+            "WHERE action_task_id = ? AND state = 'leased' "
+            "AND lease_expires IS NOT NULL AND lease_expires > ?",
+            (task_id, now),
+        ).fetchall()
+        if len(rows) != 1:
+            return False
+        watermark = int(
+            conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS event_id FROM task_events"
+            ).fetchone()["event_id"]
+        )
+        conn.execute(
+            "UPDATE task_event_actions SET started_at = COALESCE(started_at, ?), "
+            "started_event_id = COALESCE(started_event_id, ?), updated_at = ? "
+            "WHERE consumer_id = ? AND event_id = ? "
+            "AND action_kind = ? AND state = 'leased' AND action_task_id = ? "
+            "AND lease_expires IS NOT NULL AND lease_expires > ?",
+            (
+                now,
+                watermark,
+                now,
+                rows[0]["consumer_id"],
+                rows[0]["event_id"],
+                rows[0]["action_kind"],
+                task_id,
+                now,
+            ),
+        )
+    return True
+
+
+def ack_supervision_action(
+    conn,
+    *,
+    consumer_id: str,
+    event_id: int,
+    action_task_id: str,
+    outcome: str,
+    action_event_id: Optional[int],
+    summary: str,
+    now: Optional[int] = None,
+) -> ExceptionAction:
+    """ACK only after a fresh context read and a verifiable durable outcome."""
+    consumer_id = str(consumer_id or "").strip()
+    action_task_id = str(action_task_id or "").strip()
+    outcome = str(outcome or "").strip()
+    summary = str(summary or "").strip()
+    if not consumer_id or not action_task_id:
+        raise ValueError("consumer_id and action_task_id are required")
+    if outcome not in {"acted", "waiting_human"}:
+        raise ValueError("outcome must be 'acted' or 'waiting_human'")
+    if not summary:
+        raise ValueError("a concrete receipt summary is required")
+    now = int(time.time()) if now is None else int(now)
+    event_id = int(event_id)
+
+    with kb.write_txn(conn):
+        row = conn.execute(
+            "SELECT * FROM task_event_actions WHERE consumer_id = ? "
+            "AND event_id = ? AND action_kind = ?",
+            (consumer_id, event_id, ACTION_KIND),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("supervision action not found")
+        action = ExceptionAction.from_row(row)
+        if action.action_task_id != action_task_id:
+            raise RuntimeError("supervision ACK task identity mismatch")
+        source_event = conn.execute(
+            "SELECT task_id, kind FROM task_events WHERE id = ?",
+            (event_id,),
+        ).fetchone()
+        if source_event is None:
+            raise RuntimeError("supervision source event disappeared")
+        if action.state == "acked":
+            receipt_rows = conn.execute(
+                "SELECT payload FROM task_events WHERE task_id = ? "
+                "AND kind = 'supervision_ack'",
+                (source_event["task_id"],),
+            ).fetchall()
+            matching = []
+            for receipt_row in receipt_rows:
+                try:
+                    receipt = __import__("json").loads(
+                        receipt_row["payload"] or "{}"
+                    )
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    receipt.get("consumer_id") == consumer_id
+                    and receipt.get("event_id") == event_id
+                    and receipt.get("action_task_id") == action_task_id
+                ):
+                    matching.append(receipt)
+            if len(matching) != 1:
+                raise RuntimeError("canonical supervision receipt is missing or ambiguous")
+            receipt = matching[0]
+            expected_action_event_id = (
+                int(action_event_id) if action_event_id is not None else None
+            )
+            if (
+                receipt.get("outcome") != outcome
+                or receipt.get("action_event_id") != expected_action_event_id
+                or receipt.get("summary") != summary[:2000]
+            ):
+                raise RuntimeError("supervision receipt replay identity mismatch")
+            return action
+        if action.state != "leased":
+            raise RuntimeError(f"supervision action is not leased: {action.state}")
+        if action.lease_expires is None or action.lease_expires <= now:
+            raise RuntimeError("supervision action lease expired before receipt ACK")
+        if action.started_at is None or action.started_event_id is None:
+            raise RuntimeError(
+                "supervision ACK requires a fresh kanban_show context read first"
+            )
+
+        source_task = conn.execute(
+            "SELECT status, block_kind FROM tasks WHERE id = ?",
+            (source_event["task_id"],),
+        ).fetchone()
+        action_task = conn.execute(
+            "SELECT assignee FROM tasks WHERE id = ?",
+            (action_task_id,),
+        ).fetchone()
+        if action_task is None:
+            raise RuntimeError("supervision review card disappeared")
+
+        verified_action_event_id: Optional[int] = None
+        if outcome == "waiting_human":
+            if (
+                source_task is None
+                or source_task["status"] != "blocked"
+                or source_task["block_kind"] != "needs_input"
+            ):
+                raise RuntimeError(
+                    "waiting_human requires the source task to remain sticky-blocked"
+                )
+            if action_event_id is not None:
+                raise ValueError("waiting_human must not claim a concrete action event")
+        else:
+            if action_event_id is None:
+                raise ValueError("acted outcome requires action_event_id")
+            candidate = conn.execute(
+                "SELECT e.id, e.task_id, e.kind, e.payload, e.created_at, "
+                "t.created_by FROM task_events e "
+                "LEFT JOIN tasks t ON t.id = e.task_id WHERE e.id = ?",
+                (int(action_event_id),),
+            ).fetchone()
+            if (
+                candidate is None
+                or int(candidate["id"]) <= action.started_event_id
+            ):
+                raise RuntimeError(
+                    "action event does not follow the fresh context read"
+                )
+            assignee = str(action_task["assignee"] or "")
+            attributed = False
+            if candidate["kind"] == "created":
+                attributed = str(candidate["created_by"] or "") == assignee
+            elif candidate["kind"] == "commented":
+                try:
+                    payload = __import__("json").loads(candidate["payload"] or "{}")
+                except (TypeError, ValueError):
+                    payload = {}
+                attributed = str(payload.get("author") or "") == assignee
+            if not attributed:
+                raise RuntimeError(
+                    "action_event_id is not a concrete event attributable to the review assignee"
+                )
+            verified_action_event_id = int(candidate["id"])
+
+        cur = conn.execute(
+            "UPDATE task_event_actions SET state = 'acked', lease_owner = NULL, "
+            "lease_expires = NULL, last_error = NULL, updated_at = ?, acked_at = ? "
+            "WHERE consumer_id = ? AND event_id = ? AND action_kind = ? "
+            "AND state = 'leased' AND action_task_id = ? AND started_at IS NOT NULL "
+            "AND started_event_id IS NOT NULL "
+            "AND lease_expires IS NOT NULL AND lease_expires > ?",
+            (
+                now,
+                now,
+                consumer_id,
+                event_id,
+                ACTION_KIND,
+                action_task_id,
+                now,
+            ),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError("supervision action changed before receipt ACK")
+        kb._append_event(
+            conn,
+            str(source_event["task_id"]),
+            "supervision_ack",
+            {
+                "consumer_id": consumer_id,
+                "event_id": event_id,
+                "source_event_id": event_id,
+                "source_event_kind": str(source_event["kind"]),
+                "action_task_id": action_task_id,
+                "started_event_id": action.started_event_id,
+                "action_event_id": verified_action_event_id,
+                "outcome": outcome,
+                "summary": summary[:2000],
+                "source_status": (
+                    str(source_task["status"]) if source_task is not None else None
+                ),
+            },
+        )
+
+    updated = _read_action(conn, consumer_id, event_id, ACTION_KIND)
+    if updated is None:  # pragma: no cover - PK invariant
+        raise RuntimeError("supervision action vanished after receipt ACK")
+    return updated
+
+
+def make_exception_review_card_handler(
+    conn,
+    *,
+    assignee: str,
+    skills: Optional[list[str]] = None,
+) -> Callable[[ExceptionAction, dict[str, Any], str], str]:
+    """Build a handler that returns one idempotent review-card task id per event."""
+    skill_list = list(skills or [])
+
+    def _handler(
+        action: ExceptionAction,
+        event: dict[str, Any],
+        idempotency_key: str,
+    ) -> str:
+        source_id = str(event["task_id"])
+        kind = str(event["kind"])
+        payload = event.get("payload")
+        try:
+            parsed_payload = __import__("json").loads(payload) if payload else {}
+        except (TypeError, ValueError):
+            parsed_payload = {"raw": str(payload)}
+        body = (
+            f"Source task: {source_id}\n"
+            f"Source event: {kind} (event_id={action.event_id})\n"
+            f"Payload: {__import__('json').dumps(parsed_payload, ensure_ascii=False, sort_keys=True)}\n\n"
+            "Review the durable source event. First call kanban_show for this "
+            "review card so supervision records a fresh context read. Then take "
+            "a concrete durable Kanban action and call kanban_supervision_ack "
+            f"with source_event_id={action.event_id} and that action event id, or "
+            "report waiting_human only when the source remains sticky-blocked. "
+            "Do not automatically clear human, financial, production, or security "
+            "blocks."
+        )
+        return kb.create_task(
+            conn,
+            title=f"[Exception] {kind}: {source_id}",
+            body=body,
+            assignee=assignee,
+            created_by="kanban-exception-supervisor",
+            idempotency_key=f"kanban-exception:{idempotency_key}",
+            skills=skill_list,
+            initial_status="running",
+        )
+
+    return _handler
+
+
+def run_exception_supervisor_once(
+    conn,
+    *,
+    consumer_id: str,
+    lease_owner: str,
+    handler: Callable[[ExceptionAction, dict[str, Any], str], Optional[str]],
+    now: Optional[int] = None,
+    lease_seconds: int = 60,
+    retry_base_seconds: int = 5,
+    max_attempts: int = 3,
+) -> Optional[ExceptionAction]:
+    """Materialize, lease, handle and ACK/NACK one exception event."""
+    now = int(time.time()) if now is None else int(now)
+    retry_base_seconds = max(1, int(retry_base_seconds))
+    max_attempts = max(1, int(max_attempts))
+    materialize_exception_actions(
+        conn,
+        consumer_id=consumer_id,
+        now=now,
+        max_attempts=max_attempts,
+    )
+    action = claim_exception_action(
+        conn,
+        consumer_id=consumer_id,
+        lease_owner=lease_owner,
+        now=now,
+        lease_seconds=lease_seconds,
+    )
+    if action is None:
+        return None
+    try:
+        event = _event_for_action(conn, action)
+    except RuntimeError as exc:
+        return _finish_action(
+            conn,
+            action,
+            state="dead_letter",
+            now=now,
+            error=str(exc)[:2000],
+        )
+    key = f"{consumer_id}:{action.event_id}:{action.action_kind}"
+    try:
+        action_task_id = handler(action, event, key)
+    except Exception as exc:
+        error = str(exc)[:2000]
+        if action.attempts >= action.max_attempts:
+            return _finish_action(
+                conn, action, state="dead_letter", now=now, error=error
+            )
+        delay = retry_base_seconds * (2 ** max(0, action.attempts - 1))
+        return _finish_action(
+            conn,
+            action,
+            state="pending",
+            now=now,
+            error=error,
+            next_attempt_at=now + delay,
+        )
+    if action_task_id:
+        return _bind_action_task(
+            conn, action, action_task_id=action_task_id, now=now
+        )
+    return _finish_action(conn, action, state="acked", now=now)
+
+
+__all__ = [
+    "ACTION_KIND",
+    "EXCEPTION_EVENT_KINDS",
+    "ExceptionAction",
+    "ack_supervision_action",
+    "claim_exception_action",
+    "ensure_supervisor_schema",
+    "make_exception_review_card_handler",
+    "mark_supervision_started",
+    "materialize_exception_actions",
+    "run_exception_supervisor_once",
+]

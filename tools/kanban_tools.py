@@ -108,6 +108,14 @@ def _check_kanban_mode() -> bool:
     return _profile_has_kanban_toolset()
 
 
+def _check_kanban_worker_mode() -> bool:
+    """Worker-only receipt tools require an exact dispatcher task scope."""
+    return (
+        not _is_delegated_child_context()
+        and bool(os.environ.get("HERMES_KANBAN_TASK"))
+    )
+
+
 def _check_kanban_orchestrator_mode() -> bool:
     """Board-routing tools (kanban_list, kanban_unblock) are intentionally
     hidden from task workers.
@@ -444,7 +452,7 @@ def _handle_show(args: dict, **kw) -> str:
                     "started_at": r.started_at, "ended_at": r.ended_at,
                 }
 
-            return json.dumps({
+            response = json.dumps({
                 "task": _task_dict(task),
                 "parents": parents,
                 "children": children,
@@ -454,7 +462,7 @@ def _handle_show(args: dict, **kw) -> str:
                     for c in comments
                 ],
                 "events": [
-                    {"kind": e.kind, "payload": e.payload,
+                    {"id": e.id, "kind": e.kind, "payload": e.payload,
                      "created_at": e.created_at, "run_id": e.run_id}
                     for e in events[-50:]   # cap; full log via CLI
                 ],
@@ -465,6 +473,13 @@ def _handle_show(args: dict, **kw) -> str:
                 # dispatcher at spawn time.
                 "worker_context": kb.build_worker_context(conn, tid),
             })
+            if os.environ.get("HERMES_KANBAN_TASK") == tid:
+                from hermes_cli import kanban_supervisor as supervisor
+
+                supervisor.mark_supervision_started(
+                    conn, action_task_id=tid
+                )
+            return response
         finally:
             conn.close()
     except ValueError as e:
@@ -935,6 +950,74 @@ def _handle_heartbeat(args: dict, **kw) -> str:
     except Exception as e:
         logger.exception("kanban_heartbeat failed")
         return tool_error(f"kanban_heartbeat: {e}")
+
+
+def _handle_supervision_ack(args: dict, **kw) -> str:
+    """ACK an exception handoff after a fresh read and durable action receipt."""
+    delegated_err = _reject_delegated_child_mutation("kanban_supervision_ack")
+    if delegated_err:
+        return delegated_err
+    action_task_id = os.environ.get("HERMES_KANBAN_TASK")
+    if not action_task_id:
+        return tool_error(
+            "kanban_supervision_ack is worker-only and requires HERMES_KANBAN_TASK"
+        )
+    source_event_id = args.get("source_event_id")
+    if source_event_id is None:
+        return tool_error("source_event_id is required")
+    try:
+        source_event_id = int(source_event_id)
+    except (TypeError, ValueError):
+        return tool_error("source_event_id must be an integer")
+    action_event_id = args.get("action_event_id")
+    if action_event_id is not None:
+        try:
+            action_event_id = int(action_event_id)
+        except (TypeError, ValueError):
+            return tool_error("action_event_id must be an integer or omitted")
+    outcome = str(args.get("outcome") or "").strip()
+    summary = str(args.get("summary") or "").strip()
+    if not summary:
+        return tool_error("summary is required")
+    summary = redact_sensitive_text(summary, force=True)
+    board = args.get("board")
+    try:
+        _, conn = _connect(board=board)
+        try:
+            from hermes_cli import kanban_supervisor as supervisor
+
+            rows = conn.execute(
+                "SELECT consumer_id FROM task_event_actions "
+                "WHERE event_id = ? AND action_kind = ? AND action_task_id = ? "
+                "AND state IN ('leased','acked')",
+                (source_event_id, supervisor.ACTION_KIND, action_task_id),
+            ).fetchall()
+            if len(rows) != 1:
+                return tool_error(
+                    "no unique supervision action matches this worker and source event"
+                )
+            action = supervisor.ack_supervision_action(
+                conn,
+                consumer_id=str(rows[0]["consumer_id"]),
+                event_id=source_event_id,
+                action_task_id=action_task_id,
+                outcome=outcome,
+                action_event_id=action_event_id,
+                summary=summary,
+            )
+            return _ok(
+                source_event_id=source_event_id,
+                action_task_id=action_task_id,
+                state=action.state,
+                outcome=outcome,
+            )
+        finally:
+            conn.close()
+    except ValueError as e:
+        return tool_error(f"kanban_supervision_ack: {e}")
+    except Exception as e:
+        logger.exception("kanban_supervision_ack failed")
+        return tool_error(f"kanban_supervision_ack: {e}")
 
 
 def _handle_comment(args: dict, **kw) -> str:
@@ -1786,6 +1869,42 @@ KANBAN_HEARTBEAT_SCHEMA = {
     },
 }
 
+KANBAN_SUPERVISION_ACK_SCHEMA = {
+    "name": "kanban_supervision_ack",
+    "description": (
+        "Acknowledge an exception-supervision handoff only after calling "
+        "kanban_show for this review card. Use outcome='acted' with the event "
+        "id of a concrete durable Kanban action, or outcome='waiting_human' "
+        "only when the source remains sticky-blocked."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "source_event_id": {
+                "type": "integer",
+                "description": "Durable source task_event id named in this card.",
+            },
+            "outcome": {
+                "type": "string",
+                "enum": ["acted", "waiting_human"],
+            },
+            "action_event_id": {
+                "type": "integer",
+                "description": (
+                    "Required for acted: event id produced by the concrete action. "
+                    "Omit for waiting_human."
+                ),
+            },
+            "summary": {
+                "type": "string",
+                "description": "Concise concrete action or human-wait reason.",
+            },
+            "board": _board_schema_prop(),
+        },
+        "required": ["source_event_id", "outcome", "summary"],
+    },
+}
+
 KANBAN_COMMENT_SCHEMA = {
     "name": "kanban_comment",
     "description": (
@@ -2177,6 +2296,15 @@ registry.register(
     handler=_handle_heartbeat,
     check_fn=_check_kanban_mode,
     emoji="💓",
+)
+
+registry.register(
+    name="kanban_supervision_ack",
+    toolset="kanban",
+    schema=KANBAN_SUPERVISION_ACK_SCHEMA,
+    handler=_handle_supervision_ack,
+    check_fn=_check_kanban_worker_mode,
+    emoji="🧾",
 )
 
 registry.register(

@@ -109,8 +109,92 @@ def _release_singleton_lock(handle) -> None:
         pass
 
 
+def _run_exception_supervisor_tick(
+    kb_module,
+    supervisor_module,
+    *,
+    assignee: str,
+    consumer_id: str,
+    lease_owner: str,
+    skills: list[str],
+    mode: str = "action",
+) -> int:
+    """Process durable exception state for at most one action per board.
+
+    ``shadow`` only materializes delivery state; it never claims, creates a card,
+    or ACKs. ``action`` performs the normal handler/claim path.
+    """
+    if mode not in {"shadow", "action"}:
+        raise ValueError(f"unsupported exception supervisor mode: {mode}")
+    processed = 0
+    try:
+        boards = kb_module.list_boards(include_archived=False)
+    except Exception:
+        boards = [kb_module.read_board_metadata(kb_module.DEFAULT_BOARD)]
+    seen_db_paths: set[str] = set()
+    for board_meta in boards:
+        slug = board_meta.get("slug") or kb_module.DEFAULT_BOARD
+        db_path = board_meta.get("db_path")
+        try:
+            resolved = str(
+                Path(db_path).expanduser().resolve()
+                if db_path
+                else kb_module.kanban_db_path(slug).resolve()
+            )
+        except Exception:
+            resolved = f"slug:{slug}"
+        if resolved in seen_db_paths:
+            continue
+        seen_db_paths.add(resolved)
+        try:
+            conn = kb_module.connect(board=slug)
+            try:
+                if mode == "shadow":
+                    processed += int(
+                        supervisor_module.materialize_exception_actions(
+                            conn, consumer_id=consumer_id
+                        )
+                    )
+                    continue
+                handler = supervisor_module.make_exception_review_card_handler(
+                    conn,
+                    assignee=assignee,
+                    skills=skills,
+                )
+                action = supervisor_module.run_exception_supervisor_once(
+                    conn,
+                    consumer_id=consumer_id,
+                    lease_owner=lease_owner,
+                    handler=handler,
+                )
+                if action is not None:
+                    processed += 1
+            finally:
+                conn.close()
+        except Exception as exc:
+            logger.warning(
+                "kanban exception supervisor: board %s tick failed: %s",
+                slug,
+                exc,
+            )
+    return processed
+
+
 class GatewayKanbanWatchersMixin:
     """Kanban watcher / notifier / dispatcher loops for GatewayRunner."""
+
+    def _start_kanban_watchers(self) -> None:
+        """Register all long-lived Kanban loops with the gateway supervisor."""
+        self._spawn_supervised(
+            self._kanban_notifier_watcher, "kanban_notifier_watcher"
+        )
+        self._spawn_supervised(
+            self._kanban_exception_supervisor_watcher,
+            "kanban_exception_supervisor_watcher",
+        )
+        self._spawn_supervised(
+            self._kanban_dispatcher_watcher, "kanban_dispatcher_watcher"
+        )
 
     async def _kanban_notifier_watcher(self, interval: float = 5.0) -> None:
         """Poll ``kanban_notify_subs`` and deliver terminal events to users.
@@ -943,6 +1027,103 @@ class GatewayKanbanWatchersMixin:
                     "kanban notifier: artifact upload (%s) failed: %s",
                     path, exc,
                 )
+
+    async def _kanban_exception_supervisor_watcher(
+        self, interval: float = 5.0
+    ) -> None:
+        """Create durable review cards for permanent Kanban exception events.
+
+        Disabled by default.  Enabling requires an explicit review assignee;
+        the dispatcher-owning gateway then processes at most one action per
+        board per tick.  SQLite work runs in a thread and each board is isolated
+        so a malformed board cannot stop supervision for the rest.
+        """
+        try:
+            from hermes_cli.config import load_config as _load_config
+        except Exception:
+            logger.warning("kanban exception supervisor: config loader unavailable")
+            return
+        env_override = os.environ.get(
+            "HERMES_KANBAN_DISPATCH_IN_GATEWAY", ""
+        ).strip().lower()
+        if env_override in {"0", "false", "no", "off"}:
+            return
+        try:
+            cfg = _load_config()
+        except Exception as exc:
+            logger.warning("kanban exception supervisor: cannot load config: %s", exc)
+            return
+        kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
+        if not kanban_cfg.get("dispatch_in_gateway", True):
+            return
+        if not kanban_cfg.get("exception_supervisor_enabled", False):
+            logger.info("kanban exception supervisor: disabled")
+            return
+        mode = str(
+            kanban_cfg.get("exception_supervisor_mode") or "action"
+        ).strip().lower()
+        if mode not in {"shadow", "action"}:
+            logger.error(
+                "kanban exception supervisor: invalid mode %r; disabled", mode
+            )
+            return
+        assignee = str(
+            kanban_cfg.get("exception_supervisor_assignee") or ""
+        ).strip()
+        if mode == "action" and not assignee:
+            logger.error(
+                "kanban exception supervisor: action mode requires explicit assignee; disabled"
+            )
+            return
+        active_profile = str(getattr(self, "_active_profile_name")())
+        consumer_id = str(
+            kanban_cfg.get("exception_supervisor_consumer_id")
+            or f"{active_profile}:exception-supervisor"
+        ).strip()
+        raw_skills = kanban_cfg.get("exception_supervisor_skills")
+        skills = (
+            [str(item) for item in raw_skills if isinstance(item, str) and item.strip()]
+            if isinstance(raw_skills, list)
+            else []
+        )
+        try:
+            configured_interval = float(
+                kanban_cfg.get("exception_supervisor_interval_seconds", interval)
+            )
+        except (TypeError, ValueError):
+            configured_interval = interval
+        interval = max(1.0, configured_interval)
+        lease_owner = f"gateway:{active_profile}:{os.getpid()}"
+
+        try:
+            from hermes_cli import kanban_db as _kb
+            from hermes_cli import kanban_supervisor as _supervisor
+        except Exception as exc:
+            logger.warning("kanban exception supervisor: imports unavailable: %s", exc)
+            return
+
+        while bool(getattr(self, "_running", False)):
+            try:
+                processed = await asyncio.to_thread(
+                    _run_exception_supervisor_tick,
+                    _kb,
+                    _supervisor,
+                    assignee=assignee,
+                    consumer_id=consumer_id,
+                    lease_owner=lease_owner,
+                    skills=skills,
+                    mode=mode,
+                )
+                if processed:
+                    logger.info(
+                        "kanban exception supervisor: processed %d action(s)", processed
+                    )
+            except Exception as exc:
+                logger.warning("kanban exception supervisor tick failed: %s", exc)
+            for _ in range(max(1, int(interval))):
+                if not bool(getattr(self, "_running", False)):
+                    return
+                await asyncio.sleep(1)
 
     async def _kanban_dispatcher_watcher(self) -> None:
         """Embedded kanban dispatcher — one tick every `dispatch_interval_seconds`.

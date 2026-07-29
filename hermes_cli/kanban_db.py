@@ -1359,6 +1359,33 @@ CREATE TABLE IF NOT EXISTS task_events (
     created_at INTEGER NOT NULL
 );
 
+-- Durable per-consumer delivery state for exception supervision. task_events
+-- remains the sole event truth; this table stores only lease/retry/ACK state.
+CREATE TABLE IF NOT EXISTS task_event_actions (
+    consumer_id     TEXT NOT NULL,
+    event_id        INTEGER NOT NULL,
+    action_kind     TEXT NOT NULL,
+    state           TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(state IN ('pending','leased','acked','dead_letter')),
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    max_attempts    INTEGER NOT NULL DEFAULT 3,
+    lease_owner     TEXT,
+    lease_expires   INTEGER,
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    acked_at        INTEGER,
+    action_task_id  TEXT,
+    started_at      INTEGER,
+    started_event_id INTEGER,
+    PRIMARY KEY (consumer_id, event_id, action_kind)
+);
+CREATE INDEX IF NOT EXISTS idx_task_event_actions_claim
+    ON task_event_actions(consumer_id, state, next_attempt_at, event_id);
+CREATE INDEX IF NOT EXISTS idx_task_event_actions_lease
+    ON task_event_actions(consumer_id, state, lease_expires);
+
 -- Historical attempt record. Each time the dispatcher claims a task, a
 -- new row is created here; claim state, PID, heartbeat, runtime cap,
 -- and structured summary all live on the run, not the task. Multiple
@@ -2651,6 +2678,37 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_events_run "
         "ON task_events(run_id, id)"
     )
+
+    action_table_exists = conn.execute(
+        "SELECT name FROM sqlite_master "
+        "WHERE type='table' AND name='task_event_actions'"
+    ).fetchone() is not None
+    if action_table_exists:
+        action_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(task_event_actions)")
+        }
+        if "action_task_id" not in action_cols:
+            _add_column_if_missing(
+                conn,
+                "task_event_actions",
+                "action_task_id",
+                "action_task_id TEXT",
+            )
+        if "started_at" not in action_cols:
+            _add_column_if_missing(
+                conn,
+                "task_event_actions",
+                "started_at",
+                "started_at INTEGER",
+            )
+        if "started_event_id" not in action_cols:
+            _add_column_if_missing(
+                conn,
+                "task_event_actions",
+                "started_event_id",
+                "started_event_id INTEGER",
+            )
 
     notify_table_exists = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='kanban_notify_subs'"

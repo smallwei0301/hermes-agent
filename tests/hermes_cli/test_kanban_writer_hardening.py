@@ -341,7 +341,7 @@ def test_long_socket_path_rejects_unsafe_runtime_directory(
     runtime_base.rmdir()
 
 
-def test_worker_pid_starttime_is_persisted_on_exact_attempt(tmp_path: Path) -> None:
+def test_worker_starttime_ticks_is_persisted_on_exact_attempt(tmp_path: Path) -> None:
     db_path = tmp_path / "kanban.db"
     kb.init_db(db_path)
     with kb.connect_closing(db_path) as conn:
@@ -357,11 +357,11 @@ def test_worker_pid_starttime_is_persisted_on_exact_attempt(tmp_path: Path) -> N
             expected_claim_lock=claimed.claim_lock,
         ) is True
         task_row = conn.execute(
-            "SELECT worker_pid, worker_pid_starttime FROM tasks WHERE id=?",
+            "SELECT worker_pid, worker_starttime_ticks FROM tasks WHERE id=?",
             (task_id,),
         ).fetchone()
         run_row = conn.execute(
-            "SELECT worker_pid, worker_pid_starttime FROM task_runs WHERE id=?",
+            "SELECT worker_pid, worker_starttime_ticks FROM task_runs WHERE id=?",
             (claimed.current_run_id,),
         ).fetchone()
     assert tuple(task_row) == (12345, 987654)
@@ -438,7 +438,7 @@ def test_manual_reclaim_without_recorded_identity_keeps_claim(
         claimed = kb.claim_task(conn, task_id, claimer=f"{host}:legacy")
         assert claimed is not None
         conn.execute(
-            "UPDATE tasks SET worker_pid=12345, worker_pid_starttime=NULL "
+            "UPDATE tasks SET worker_pid=12345, worker_starttime_ticks=NULL "
             "WHERE id=?",
             (task_id,),
         )

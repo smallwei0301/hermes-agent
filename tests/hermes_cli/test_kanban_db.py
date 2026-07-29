@@ -1228,7 +1228,7 @@ def test_dispatch_preserves_claim_when_unidentified_spawn_survives(
     assert task.claim_lock is not None
     assert task.claim_expires is not None
     assert task.worker_pid == 12345
-    assert task.worker_pid_starttime is None
+    assert task.worker_starttime_ticks is None
     assert event["kind"] == "reclaim_deferred"
     import json
 
@@ -1494,7 +1494,7 @@ def test_unidentified_spawn_survivor_remains_claimed_after_defer_expiry(
     assert after.status == "running"
     assert after.claim_lock == original.claim_lock
     assert after.worker_pid == 12345
-    assert after.worker_pid_starttime is None
+    assert after.worker_starttime_ticks is None
     assert after.claim_expires is not None and after.claim_expires > 1
 
 
@@ -1515,7 +1515,7 @@ def test_review_dispatch_preserves_claim_when_unidentified_spawn_survives(
     assert task.status == "running"
     assert task.claim_lock is not None
     assert task.worker_pid == 23456
-    assert task.worker_pid_starttime is None
+    assert task.worker_starttime_ticks is None
 
 
 def test_spawn_identity_capture_handles_nonstandard_kill_exception(monkeypatch):
@@ -1648,7 +1648,7 @@ def test_crash_detection_treats_reused_pid_as_original_worker_gone(
         task = kb.get_task(conn, task_id)
         assert task.status == "ready"
         assert task.worker_pid is None
-        assert task.worker_pid_starttime is None
+        assert task.worker_starttime_ticks is None
 
 
 def test_terminal_transitions_clear_worker_process_identity(kanban_home):
@@ -1686,11 +1686,11 @@ def test_terminal_transitions_clear_worker_process_identity(kanban_home):
 
             assert transition(task_id, claimed.current_run_id)
             task_row = conn.execute(
-                "SELECT worker_pid, worker_pid_starttime FROM tasks WHERE id=?",
+                "SELECT worker_pid, worker_starttime_ticks FROM tasks WHERE id=?",
                 (task_id,),
             ).fetchone()
             run_row = conn.execute(
-                "SELECT worker_pid, worker_pid_starttime FROM task_runs WHERE id=?",
+                "SELECT worker_pid, worker_starttime_ticks FROM task_runs WHERE id=?",
                 (claimed.current_run_id,),
             ).fetchone()
             assert tuple(task_row) == (None, None)
@@ -2345,7 +2345,7 @@ def test_dispatch_records_spawned_process_starttime(
             max_spawn=1,
         )
         row = conn.execute(
-            "SELECT worker_pid, worker_pid_starttime FROM tasks WHERE id=?",
+            "SELECT worker_pid, worker_starttime_ticks FROM tasks WHERE id=?",
             (task_id,),
         ).fetchone()
 
@@ -2370,7 +2370,7 @@ def test_dispatch_uses_identity_captured_by_default_spawn(
             max_spawn=1,
         )
         row = conn.execute(
-            "SELECT worker_pid, worker_pid_starttime FROM tasks WHERE id=?",
+            "SELECT worker_pid, worker_starttime_ticks FROM tasks WHERE id=?",
             (task_id,),
         ).fetchone()
 
@@ -2953,7 +2953,7 @@ def test_dispatch_worktree_task_rerun_reuses_existing_linked_worktree_and_branch
 
         conn.execute(
             "UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL, "
-            "worker_pid=NULL, worker_pid_starttime=NULL WHERE id=?",
+            "worker_pid=NULL, worker_starttime_ticks=NULL WHERE id=?",
             (tid,),
         )
         conn.commit()

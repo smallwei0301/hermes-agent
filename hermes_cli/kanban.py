@@ -1922,13 +1922,38 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                         diags_by_task[tid] = dl
 
         supervisor_by_task = kd.compute_supervisor_diagnostics(conn)
-        if getattr(args, "task", None):
+        requested_task = getattr(args, "task", None)
+        diagnostic_task_ids = [requested_task] if requested_task else ids
+        allowed_task_ids = set(diagnostic_task_ids)
+        control_by_task = kd.compute_control_plane_diagnostics(
+            conn,
+            task_ids=diagnostic_task_ids,
+        )
+        if requested_task:
             supervisor_diags = supervisor_by_task.get(args.task, [])
             if supervisor_diags:
                 diags_by_task.setdefault(args.task, []).extend(supervisor_diags)
+            control_diags = control_by_task.get(args.task, [])
+            if control_diags:
+                diags_by_task.setdefault(args.task, []).extend(control_diags)
         else:
             for tid, supervisor_diags in supervisor_by_task.items():
+                if tid not in allowed_task_ids:
+                    continue
                 diags_by_task.setdefault(tid, []).extend(supervisor_diags)
+            for tid, control_diags in control_by_task.items():
+                if tid not in allowed_task_ids:
+                    continue
+                diags_by_task.setdefault(tid, []).extend(control_diags)
+
+        severity_idx = {severity: i for i, severity in enumerate(kd.SEVERITY_ORDER)}
+        for diagnostics in diags_by_task.values():
+            diagnostics.sort(
+                key=lambda diagnostic: (
+                    -severity_idx.get(diagnostic.severity, -1),
+                    -diagnostic.last_seen_at,
+                )
+            )
 
         # Severity filter.
         sev = getattr(args, "severity", None)

@@ -310,6 +310,24 @@ def _compute_task_diagnostics(
         )
         if diags:
             out[tid] = [d.to_dict() for d in diags]
+
+    allowed_task_ids = set(row_ids)
+    for supplemental in (
+        kd.compute_supervisor_diagnostics(conn),
+        kd.compute_control_plane_diagnostics(conn, task_ids=row_ids),
+    ):
+        for tid, diagnostics in supplemental.items():
+            if tid not in allowed_task_ids:
+                continue
+            out.setdefault(tid, []).extend(d.to_dict() for d in diagnostics)
+    severity_idx = {severity: i for i, severity in enumerate(kd.SEVERITY_ORDER)}
+    for diagnostics in out.values():
+        diagnostics.sort(
+            key=lambda diagnostic: (
+                -severity_idx.get(diagnostic.get("severity"), -1),
+                -int(diagnostic.get("last_seen_at") or 0),
+            )
+        )
     return out
 
 

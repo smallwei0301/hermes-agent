@@ -2166,6 +2166,48 @@ def test_diagnostics_endpoint_surfaces_blocked_hallucination(client):
     assert "t_ffff00001234" in row["diagnostics"][0]["data"]["phantom_ids"]
 
 
+def test_dashboard_surfaces_control_plane_diagnostics(client):
+    conn = kb.connect()
+    try:
+        workflow = kb.create_workflow(
+            conn, template_id="tpl", workflow_id="wf_dashboarddiag"
+        )
+        task_id = kb.create_task(
+            conn,
+            title="paused dashboard spawn",
+            assignee="ava",
+            workflow_id=workflow.id,
+            workflow_generation=workflow.generation,
+        )
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE workflows SET state = 'paused', generation = 1, "
+                "paused_at = 100, updated_at = 100 WHERE id = ?",
+                (workflow.id,),
+            )
+            conn.execute(
+                "INSERT INTO task_runs "
+                "(task_id, profile, workflow_id, workflow_generation, status, "
+                "started_at) VALUES (?, 'ava', ?, 0, 'running', 101)",
+                (task_id, workflow.id),
+            )
+    finally:
+        conn.close()
+
+    response = client.get("/api/plugins/kanban/diagnostics")
+    assert response.status_code == 200
+    rows = response.json()["diagnostics"]
+    row = next(item for item in rows if item["task_id"] == task_id)
+    assert row["diagnostics"][0]["kind"] == "paused_workflow_spawn"
+    assert row["diagnostics"][0]["severity"] == "critical"
+
+    board = client.get("/api/plugins/kanban/board").json()
+    tasks = [task for column in board["columns"] for task in column["tasks"]]
+    card = next(task for task in tasks if task["id"] == task_id)
+    assert card["diagnostics"][0]["kind"] == "paused_workflow_spawn"
+    assert card["warnings"]["highest_severity"] == "critical"
+
+
 def test_diagnostics_endpoint_severity_filter(client):
     """Severity filter is at-or-above: warning includes warning+error+critical,
     error includes error+critical, critical is exact (no higher level)."""

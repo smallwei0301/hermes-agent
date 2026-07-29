@@ -9,6 +9,8 @@ engine works on sqlite3.Row objects as well as dataclasses.
 
 from __future__ import annotations
 
+import json
+import sqlite3
 import time
 from pathlib import Path
 
@@ -855,3 +857,216 @@ def test_supervisor_healthy_ack_is_silent_but_bad_receipt_is_critical():
     assert diagnostic.kind == "supervisor_receipt_invalid"
     assert diagnostic.severity == "critical"
     assert diagnostic.data["event_to_ack_seconds"] == 20
+
+
+def test_control_diagnostics_flags_same_second_pause_spawn_and_clears_on_resume(
+    tmp_path,
+):
+    db = tmp_path / "kanban.db"
+    kb.init_db(db)
+    with kb.connect_closing(db) as conn:
+        workflow = kb.create_workflow(
+            conn, template_id="tpl", workflow_id="wf_diagpause"
+        )
+        task_id = kb.create_task(
+            conn,
+            title="paused spawn",
+            assignee="ava",
+            workflow_id=workflow.id,
+            workflow_generation=workflow.generation,
+        )
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE workflows SET state = 'paused', generation = 1, "
+                "paused_at = 100, updated_at = 100 WHERE id = ?",
+                (workflow.id,),
+            )
+            conn.execute(
+                "INSERT INTO task_runs "
+                "(task_id, profile, workflow_id, workflow_generation, status, "
+                "started_at) VALUES (?, 'ava', ?, 0, 'running', 100)",
+                (task_id, workflow.id),
+            )
+        grouped = kd.compute_control_plane_diagnostics(conn, now=200)
+        assert [d.kind for d in grouped[task_id]] == ["paused_workflow_spawn"]
+        assert kd.compute_control_plane_diagnostics(
+            conn, task_ids=["t_not_selected"], now=200
+        ) == {}
+        read_only = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        read_only.row_factory = sqlite3.Row
+        try:
+            read_only.execute("PRAGMA query_only = ON")
+            read_only_grouped = kd.compute_control_plane_diagnostics(
+                read_only, task_ids=[task_id], now=200
+            )
+            assert [d.kind for d in read_only_grouped[task_id]] == [
+                "paused_workflow_spawn"
+            ]
+        finally:
+            read_only.close()
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE workflows SET state = 'active', paused_at = NULL "
+                "WHERE id = ?",
+                (workflow.id,),
+            )
+        assert kd.compute_control_plane_diagnostics(conn, now=201) == {}
+
+
+def test_control_diagnostics_flags_live_terminal_tree_and_post_terminal_mutation(
+    tmp_path,
+):
+    db = tmp_path / "kanban.db"
+    kb.init_db(db)
+    with kb.connect_closing(db) as conn:
+        task_id = kb.create_task(conn, title="terminal residue", assignee="ava")
+        with kb.write_txn(conn):
+            run_id = int(
+                conn.execute(
+                    "INSERT INTO task_runs "
+                    "(task_id, profile, status, claim_lock, worker_pid, "
+                    "worker_starttime_ticks, started_at) "
+                    "VALUES (?, 'ava', 'running', 'claim', 4242, 99, 50)",
+                    (task_id,),
+                ).lastrowid
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'running', current_run_id = ?, "
+                "claim_lock = 'claim', worker_pid = 4242, "
+                "worker_starttime_ticks = 99 WHERE id = ?",
+                (run_id, task_id),
+            )
+            conn.execute(
+                "INSERT INTO task_terminal_intents "
+                "(task_id, run_id, outcome, payload, state, claim_lock, "
+                "worker_pid, worker_starttime_ticks, requested_at) "
+                "VALUES (?, ?, 'completed', '{}', 'pending', 'claim', 4242, 99, 100)",
+                (task_id, run_id),
+            )
+            kb._append_event(
+                conn,
+                task_id,
+                "terminal_intent_requested",
+                {"run_id": run_id, "outcome": "completed"},
+                run_id=run_id,
+            )
+            for lifecycle_kind in ("heartbeat", "dependency_wait", "completed"):
+                kb._append_event(
+                    conn,
+                    task_id,
+                    lifecycle_kind,
+                    {"source": "system"},
+                    run_id=run_id,
+                )
+            kb._append_event(
+                conn,
+                task_id,
+                "commented",
+                {"author": "ava", "body": "late mutation"},
+            )
+            kb._append_event(
+                conn,
+                task_id,
+                "attached",
+                {"attachment_id": "att_late", "filename": "late.txt"},
+            )
+        grouped = kd.compute_control_plane_diagnostics(
+            conn,
+            now=200,
+            process_quiesced=lambda pid, starttime: False,
+            terminal_grace_seconds=30,
+        )
+    assert {d.kind for d in grouped[task_id]} == {
+        "terminal_process_live",
+        "post_terminal_mutation",
+    }
+    mutation = next(
+        d for d in grouped[task_id] if d.kind == "post_terminal_mutation"
+    )
+    assert mutation.data["mutation_kinds"] == ["commented", "attached"]
+    assert mutation.count == 2
+    with kb.connect_closing(db) as conn:
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_terminal_intents SET state = 'quiesced', "
+                "quiesced_at = 120 WHERE task_id = ? AND run_id = ?",
+                (task_id, run_id),
+            )
+        stalled = kd.compute_control_plane_diagnostics(
+            conn,
+            now=200,
+            process_quiesced=lambda pid, starttime: True,
+            terminal_grace_seconds=30,
+        )
+    assert {d.kind for d in stalled[task_id]} == {
+        "terminal_finalize_stalled",
+        "post_terminal_mutation",
+    }
+
+
+def test_cli_diagnostics_json_merges_control_plane_findings(
+    tmp_path, monkeypatch, capsys
+):
+    from argparse import Namespace
+    from hermes_cli import kanban as kanban_cli
+
+    db = tmp_path / "kanban.db"
+    kb.init_db(db)
+    with kb.connect_closing(db) as conn:
+        workflow = kb.create_workflow(
+            conn, template_id="tpl", workflow_id="wf_diagcli"
+        )
+        task_id = kb.create_task(
+            conn,
+            title="paused cli",
+            assignee="ava",
+            workflow_id=workflow.id,
+            workflow_generation=workflow.generation,
+        )
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE workflows SET state = 'paused', generation = 1, "
+                "paused_at = 100, updated_at = 100 WHERE id = ?",
+                (workflow.id,),
+            )
+            conn.execute(
+                "INSERT INTO task_runs "
+                "(task_id, profile, workflow_id, workflow_generation, status, "
+                "started_at) VALUES (?, 'ava', ?, 0, 'running', 101)",
+                (task_id, workflow.id),
+            )
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db))
+    rc = kanban_cli._cmd_diagnostics(
+        Namespace(task=task_id, json=True, severity=None)
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload[0]["task_id"] == task_id
+    assert payload[0]["diagnostics"][0]["kind"] == "paused_workflow_spawn"
+    assert payload[0]["diagnostics"][0]["severity"] == "critical"
+
+
+def test_cli_fleet_diagnostics_ignores_orphan_terminal_intent(
+    tmp_path, monkeypatch, capsys
+):
+    from argparse import Namespace
+    from hermes_cli import kanban as kanban_cli
+
+    db = tmp_path / "kanban.db"
+    kb.init_db(db)
+    with kb.connect_closing(db) as conn:
+        with kb.write_txn(conn):
+            conn.execute(
+                "INSERT INTO task_terminal_intents "
+                "(task_id, run_id, outcome, payload, state, claim_lock, "
+                "worker_pid, worker_starttime_ticks, requested_at) "
+                "VALUES ('t_orphan0000', 99, 'completed', '{}', 'pending', "
+                "'claim', 999999, 1, 1)"
+            )
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db))
+    rc = kanban_cli._cmd_diagnostics(
+        Namespace(task=None, json=True, severity=None)
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload == []

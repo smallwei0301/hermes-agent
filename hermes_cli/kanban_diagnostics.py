@@ -1000,6 +1000,381 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     )]
 
 
+def supervisor_snapshot_diagnostic(snapshot: dict[str, Any]) -> Optional[Diagnostic]:
+    """Map one durable delivery snapshot to an active operator diagnostic."""
+
+    classification = str(snapshot.get("classification") or "")
+    state = str(snapshot.get("state") or "")
+    if classification == "acked" and state == "acked":
+        if (
+            snapshot.get("receipt_payload") is not None
+            and not snapshot.get("receipt_ambiguous", False)
+        ):
+            return None
+        classification = "receipt_invalid"
+
+    specs = {
+        "pending": (
+            "supervisor_pending",
+            "warning",
+            "Exception supervision pending",
+        ),
+        "leased": (
+            "supervisor_leased",
+            "warning",
+            "Exception supervision leased",
+        ),
+        "retry": (
+            "supervisor_retry",
+            "error",
+            "Exception supervision retry scheduled",
+        ),
+        "lease_expired": (
+            "supervisor_lease_expired",
+            "error",
+            "Exception supervision lease expired",
+        ),
+        "dead_letter": (
+            "supervisor_dead_letter",
+            "critical",
+            "Exception supervision dead-lettered",
+        ),
+        "source_missing": (
+            "supervisor_source_missing",
+            "critical",
+            "Exception supervision source event missing",
+        ),
+        "receipt_invalid": (
+            "supervisor_receipt_invalid",
+            "critical",
+            "Exception supervision receipt invalid",
+        ),
+    }
+    spec = specs.get(classification)
+    if spec is None:
+        return None
+    kind, severity, title = spec
+    source_event_id = snapshot.get("source_event_id")
+    action_task_id = snapshot.get("action_task_id")
+    detail = (
+        f"Consumer {snapshot.get('consumer_id')!r} delivery for event "
+        f"{source_event_id!r} is {classification}. Attempts "
+        f"{snapshot.get('attempts', 0)}/{snapshot.get('max_attempts', '?')}; "
+        f"action card {action_task_id or '(not bound)'}."
+    )
+    if snapshot.get("last_error"):
+        detail += f" Last error: {snapshot['last_error']}"
+    actions = [
+        DiagnosticAction(
+            kind="cli_hint",
+            label="Inspect supervisor delivery state",
+            payload={"command": "hermes kanban diagnostics --json"},
+            suggested=severity in {"error", "critical"},
+        )
+    ]
+    first_seen = int(snapshot.get("source_event_created_at") or 0)
+    last_seen = int(
+        snapshot.get("acked_at")
+        or snapshot.get("started_at")
+        or snapshot.get("source_event_created_at")
+        or 0
+    )
+    return Diagnostic(
+        kind=kind,
+        severity=severity,
+        title=title,
+        detail=detail,
+        actions=actions,
+        first_seen_at=first_seen,
+        last_seen_at=last_seen,
+        count=max(1, int(snapshot.get("attempts") or 0)),
+        data=dict(snapshot),
+    )
+
+
+def compute_control_plane_diagnostics(
+    conn,
+    *,
+    task_ids: Optional[Iterable[str]] = None,
+    now: Optional[int] = None,
+    process_quiesced=None,
+    terminal_grace_seconds: int = 30,
+) -> dict[str, list[Diagnostic]]:
+    """Diagnose workflow-pause and terminal-quiescence policy violations."""
+    from hermes_cli import kanban_db as kb
+
+    selected_task_ids = (
+        None
+        if task_ids is None
+        else tuple(dict.fromkeys(str(task_id) for task_id in task_ids))
+    )
+    if selected_task_ids == ():
+        return {}
+    now_ts = int(time.time()) if now is None else int(now)
+    grace = max(0, int(terminal_grace_seconds))
+    if process_quiesced is None:
+        process_quiesced = kb._process_group_quiesced
+    grouped: dict[str, list[Diagnostic]] = {}
+
+    task_placeholders = (
+        ",".join("?" for _ in selected_task_ids)
+        if selected_task_ids is not None
+        else ""
+    )
+    paused_task_filter = (
+        f" AND r.task_id IN ({task_placeholders})"
+        if selected_task_ids is not None
+        else ""
+    )
+    paused_rows = conn.execute(
+        "SELECT r.task_id, r.id AS run_id, r.started_at, r.profile, "
+        "r.workflow_generation, w.id AS workflow_id, w.generation, w.paused_at "
+        "FROM workflows AS w JOIN task_runs AS r ON r.workflow_id = w.id "
+        "WHERE w.state = 'paused' AND r.status = 'running' "
+        "AND r.started_at >= w.paused_at"
+        f"{paused_task_filter} "
+        "ORDER BY r.task_id, r.id",
+        selected_task_ids or (),
+    ).fetchall()
+    for row in paused_rows:
+        task_id = str(row["task_id"])
+        diagnostic = Diagnostic(
+            kind="paused_workflow_spawn",
+            severity="critical",
+            title="Paused workflow spawned or claimed new work",
+            detail=(
+                f"Run {row['run_id']} started at {row['started_at']} after workflow "
+                f"{row['workflow_id']} was paused at {row['paused_at']}. The owner-stop "
+                "generation barrier was bypassed."
+            ),
+            actions=[
+                DiagnosticAction(
+                    kind="cli_hint",
+                    label="Inspect paused workflow and active run",
+                    payload={"command": "hermes kanban diagnostics --json"},
+                    suggested=True,
+                )
+            ],
+            first_seen_at=int(row["started_at"]),
+            last_seen_at=now_ts,
+            data={
+                "workflow_id": row["workflow_id"],
+                "workflow_generation": row["generation"],
+                "run_workflow_generation": row["workflow_generation"],
+                "run_id": int(row["run_id"]),
+                "paused_at": int(row["paused_at"]),
+                "started_at": int(row["started_at"]),
+                "profile": row["profile"],
+            },
+        )
+        grouped.setdefault(task_id, []).append(diagnostic)
+
+    mutation_kinds = {
+        "edited",
+        "commented",
+        "linked",
+        "attached",
+        "unblocked",
+        "blocked",
+    }
+    intent_task_filter = (
+        f" AND i.task_id IN ({task_placeholders})"
+        if selected_task_ids is not None
+        else ""
+    )
+    intents = conn.execute(
+        "SELECT i.*, t.status AS task_status FROM task_terminal_intents AS i "
+        "LEFT JOIN tasks AS t ON t.id = i.task_id "
+        "WHERE i.state IN ('pending', 'quiesced') "
+        f"{intent_task_filter} "
+        "ORDER BY i.requested_at, i.task_id, i.run_id",
+        selected_task_ids or (),
+    ).fetchall()
+    mutation_placeholders = ",".join("?" for _ in mutation_kinds)
+    mutation_rows = conn.execute(
+        "WITH request_events AS ("
+        "  SELECT i.task_id, i.run_id, MIN(e.id) AS request_event_id "
+        "  FROM task_terminal_intents AS i "
+        "  JOIN task_events AS e ON e.task_id = i.task_id "
+        "    AND e.run_id = i.run_id "
+        "    AND e.kind = 'terminal_intent_requested' "
+        "  WHERE i.state IN ('pending', 'quiesced') "
+        f"  {intent_task_filter} "
+        "  GROUP BY i.task_id, i.run_id"
+        ") "
+        "SELECT r.task_id, r.run_id, r.request_event_id, "
+        "m.id, m.kind, m.created_at "
+        "FROM request_events AS r "
+        "JOIN task_events AS m ON m.task_id = r.task_id "
+        "  AND m.id > r.request_event_id "
+        f"WHERE m.kind IN ({mutation_placeholders}) "
+        "ORDER BY r.task_id, r.run_id, m.id",
+        (*((selected_task_ids or ())), *sorted(mutation_kinds)),
+    ).fetchall()
+    mutations_by_intent: dict[tuple[str, int], list[Any]] = {}
+    for row in mutation_rows:
+        key = (str(row["task_id"]), int(row["run_id"]))
+        mutations_by_intent.setdefault(key, []).append(row)
+
+    for intent in intents:
+        task_id = str(intent["task_id"])
+        requested_at = int(intent["requested_at"])
+        age = max(0, now_ts - requested_at)
+        if intent["state"] == "pending" and age >= grace:
+            pid = intent["worker_pid"]
+            starttime = intent["worker_starttime_ticks"]
+            quiesced = False
+            check_error = None
+            if pid is not None and starttime is not None:
+                try:
+                    quiesced = bool(process_quiesced(int(pid), int(starttime)))
+                except Exception as exc:  # diagnostics must isolate probe failures
+                    check_error = f"{type(exc).__name__}: {exc}"
+            if not quiesced:
+                grouped.setdefault(task_id, []).append(
+                    Diagnostic(
+                        kind="terminal_process_live",
+                        severity="critical",
+                        title="Terminal request still has a live or unproven process tree",
+                        detail=(
+                            f"Terminal intent for run {intent['run_id']} has remained "
+                            f"pending for {age}s; exact worker PID {pid} / starttime "
+                            f"{starttime} is not proven quiesced."
+                        ),
+                        actions=[
+                            DiagnosticAction(
+                                kind="cli_hint",
+                                label="Inspect terminal intent and worker process",
+                                payload={
+                                    "command": f"hermes kanban show {task_id} --json"
+                                },
+                                suggested=True,
+                            )
+                        ],
+                        first_seen_at=requested_at + grace,
+                        last_seen_at=now_ts,
+                        data={
+                            "run_id": int(intent["run_id"]),
+                            "worker_pid": pid,
+                            "worker_starttime_ticks": starttime,
+                            "requested_at": requested_at,
+                            "age_seconds": age,
+                            "probe_error": check_error,
+                        },
+                    )
+                )
+        elif intent["state"] == "quiesced" and intent["quiesced_at"] is not None:
+            quiesced_at = int(intent["quiesced_at"])
+            quiesced_age = max(0, now_ts - quiesced_at)
+            if quiesced_age >= grace and intent["task_status"] == "running":
+                grouped.setdefault(task_id, []).append(
+                    Diagnostic(
+                        kind="terminal_finalize_stalled",
+                        severity="error",
+                        title="Quiesced terminal intent was not finalized",
+                        detail=(
+                            f"Run {intent['run_id']} was proven quiesced "
+                            f"{quiesced_age}s ago, but its task is still running and "
+                            "the canonical terminal transition has not committed."
+                        ),
+                        actions=[
+                            DiagnosticAction(
+                                kind="cli_hint",
+                                label="Run terminal-intent reconciliation",
+                                payload={"command": "hermes kanban diagnostics --json"},
+                                suggested=True,
+                            )
+                        ],
+                        first_seen_at=quiesced_at + grace,
+                        last_seen_at=now_ts,
+                        data={
+                            "run_id": int(intent["run_id"]),
+                            "quiesced_at": quiesced_at,
+                            "quiesced_age_seconds": quiesced_age,
+                            "task_status": intent["task_status"],
+                        },
+                    )
+                )
+
+        intent_mutations = mutations_by_intent.get(
+            (task_id, int(intent["run_id"])), []
+        )
+        if intent_mutations:
+            request_event_id = int(intent_mutations[0]["request_event_id"])
+            grouped.setdefault(task_id, []).append(
+                Diagnostic(
+                    kind="post_terminal_mutation",
+                    severity="critical",
+                    title="Task mutated after its terminal request",
+                    detail=(
+                        f"Run {intent['run_id']} emitted {len(intent_mutations)} mutation "
+                        "event(s) after terminal intent. Worker tool dispatch should have "
+                        "stopped at the terminal boundary."
+                    ),
+                    actions=[
+                        DiagnosticAction(
+                            kind="cli_hint",
+                            label="Inspect post-terminal event residue",
+                            payload={"command": f"hermes kanban show {task_id} --json"},
+                            suggested=True,
+                        )
+                    ],
+                    first_seen_at=int(intent_mutations[0]["created_at"]),
+                    last_seen_at=int(intent_mutations[-1]["created_at"]),
+                    count=len(intent_mutations),
+                    data={
+                        "run_id": int(intent["run_id"]),
+                        "requested_event_id": request_event_id,
+                        "mutation_event_ids": [
+                            int(row["id"]) for row in intent_mutations
+                        ],
+                        "mutation_kinds": [
+                            str(row["kind"]) for row in intent_mutations
+                        ],
+                    },
+                )
+            )
+
+    severity_idx = {s: i for i, s in enumerate(SEVERITY_ORDER)}
+    for diagnostics in grouped.values():
+        diagnostics.sort(
+            key=lambda d: (-severity_idx.get(d.severity, -1), -d.last_seen_at)
+        )
+    return grouped
+
+
+def compute_supervisor_diagnostics(
+    conn,
+    *,
+    consumer_id: Optional[str] = None,
+    now: Optional[int] = None,
+) -> dict[str, list[Diagnostic]]:
+    """Return active supervisor diagnostics grouped by source task/event."""
+
+    from hermes_cli import kanban_supervisor as supervisor
+
+    grouped: dict[str, list[Diagnostic]] = {}
+    for snapshot in supervisor.list_exception_action_snapshots(
+        conn, consumer_id=consumer_id, now=now
+    ):
+        diagnostic = supervisor_snapshot_diagnostic(snapshot)
+        if diagnostic is None:
+            continue
+        key = snapshot.get("source_task_id") or (
+            f"event:{snapshot.get('source_event_id')}"
+        )
+        grouped.setdefault(str(key), []).append(diagnostic)
+    severity_idx = {s: i for i, s in enumerate(SEVERITY_ORDER)}
+    for diagnostics in grouped.values():
+        diagnostics.sort(
+            key=lambda d: (
+                -severity_idx.get(d.severity, -1),
+                -d.last_seen_at,
+            )
+        )
+    return grouped
+
+
 # Registry — order matters: rules higher on the list render first when
 # severity ties. Add new rules here.
 _RULES: list[RuleFn] = [
@@ -1025,6 +1400,17 @@ DIAGNOSTIC_KINDS = (
     "stuck_in_blocked",
     "block_unblock_cycling",
     "stranded_in_ready",
+    "paused_workflow_spawn",
+    "terminal_process_live",
+    "terminal_finalize_stalled",
+    "post_terminal_mutation",
+    "supervisor_pending",
+    "supervisor_leased",
+    "supervisor_retry",
+    "supervisor_lease_expired",
+    "supervisor_dead_letter",
+    "supervisor_source_missing",
+    "supervisor_receipt_invalid",
 )
 
 

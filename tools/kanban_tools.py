@@ -31,6 +31,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
+import time
+from pathlib import Path
 from typing import Any, Optional
 
 from agent.redact import redact_sensitive_text
@@ -108,12 +111,62 @@ def _check_kanban_mode() -> bool:
     return _profile_has_kanban_toolset()
 
 
-def _check_kanban_worker_mode() -> bool:
-    """Worker-only receipt tools require an exact dispatcher task scope."""
-    return (
-        not _is_delegated_child_context()
-        and bool(os.environ.get("HERMES_KANBAN_TASK"))
+def _connect_kanban_readonly_for_scope_check():
+    """Open the selected existing board read-only without bootstrap/migration."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    db_path = kb.kanban_db_path()
+    if not db_path.is_file():
+        raise FileNotFoundError(db_path)
+    conn = connect_tracked(
+        db_path.resolve().as_uri() + "?mode=ro",
+        tracking_path=db_path,
+        uri=True,
+        isolation_level=None,
+        timeout=1.0,
     )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
+def _check_kanban_worker_mode() -> bool:
+    """Expose receipt ACK only to the exact active supervision card worker."""
+    if _is_delegated_child_context():
+        return False
+    task_id = str(os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    profile = str(os.environ.get("HERMES_PROFILE") or "").strip()
+    if not task_id or not profile:
+        return False
+    conn = None
+    try:
+        conn = _connect_kanban_readonly_for_scope_check()
+        from hermes_cli import kanban_supervisor as supervisor
+
+        supervisor.ensure_supervisor_schema(conn)
+        rows = conn.execute(
+            "SELECT a.consumer_id FROM task_event_actions AS a "
+            "JOIN tasks AS t ON t.id = a.action_task_id "
+            "WHERE a.action_task_id = ? AND a.action_kind = ? "
+            "AND a.state = 'leased' AND a.lease_expires IS NOT NULL "
+            "AND a.lease_expires > ? AND t.status = 'running' "
+            "AND t.assignee = ?",
+            (task_id, supervisor.ACTION_KIND, int(time.time()), profile),
+        ).fetchall()
+        return len(rows) == 1
+    except Exception:
+        logger.debug(
+            "supervision receipt tool hidden: exact active action scope unavailable",
+            exc_info=True,
+        )
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+_check_kanban_worker_mode._hermes_context_sensitive = True  # type: ignore[attr-defined]
 
 
 def _check_kanban_orchestrator_mode() -> bool:
@@ -981,20 +1034,54 @@ def _handle_supervision_ack(args: dict, **kw) -> str:
         return tool_error("summary is required")
     summary = redact_sensitive_text(summary, force=True)
     board = args.get("board")
+    runtime_profile = str(os.environ.get("HERMES_PROFILE") or "").strip()
+    pinned_board = str(os.environ.get("HERMES_KANBAN_BOARD") or "").strip()
+    pinned_db = str(os.environ.get("HERMES_KANBAN_DB") or "").strip()
+    if not runtime_profile or not pinned_board or not pinned_db:
+        return tool_error(
+            "kanban_supervision_ack authorization requires dispatcher-pinned "
+            "profile and board scope"
+        )
+    if board is not None and str(board).strip().lower() != pinned_board.lower():
+        return tool_error(
+            "kanban_supervision_ack board scope mismatch: worker is pinned to "
+            f"{pinned_board}"
+        )
     try:
-        _, conn = _connect(board=board)
+        _, conn = _connect()
         try:
             from hermes_cli import kanban_supervisor as supervisor
 
+            db_row = conn.execute("PRAGMA database_list").fetchone()
+            actual_db = (
+                Path(str(db_row[2])).resolve()
+                if db_row is not None and len(db_row) >= 3 and db_row[2]
+                else None
+            )
+            if actual_db != Path(pinned_db).resolve():
+                return tool_error(
+                    "kanban_supervision_ack board scope database identity mismatch"
+                )
+            now = int(time.time())
             rows = conn.execute(
-                "SELECT consumer_id FROM task_event_actions "
-                "WHERE event_id = ? AND action_kind = ? AND action_task_id = ? "
-                "AND state IN ('leased','acked')",
-                (source_event_id, supervisor.ACTION_KIND, action_task_id),
+                "SELECT a.consumer_id FROM task_event_actions AS a "
+                "JOIN tasks AS t ON t.id = a.action_task_id "
+                "WHERE a.event_id = ? AND a.action_kind = ? "
+                "AND a.action_task_id = ? AND a.state = 'leased' "
+                "AND a.lease_expires IS NOT NULL AND a.lease_expires > ? "
+                "AND t.status = 'running' AND t.assignee = ?",
+                (
+                    source_event_id,
+                    supervisor.ACTION_KIND,
+                    action_task_id,
+                    now,
+                    runtime_profile,
+                ),
             ).fetchall()
             if len(rows) != 1:
                 return tool_error(
-                    "no unique supervision action matches this worker and source event"
+                    "kanban_supervision_ack authorization requires one exact "
+                    "active supervision lease for this worker"
                 )
             action = supervisor.ack_supervision_action(
                 conn,
@@ -1004,6 +1091,8 @@ def _handle_supervision_ack(args: dict, **kw) -> str:
                 outcome=outcome,
                 action_event_id=action_event_id,
                 summary=summary,
+                expected_runtime_profile=runtime_profile,
+                now=now,
             )
             return _ok(
                 source_event_id=source_event_id,

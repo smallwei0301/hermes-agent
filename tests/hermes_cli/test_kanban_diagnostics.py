@@ -18,6 +18,38 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_diagnostics as kd
 
 
+def _supervisor_snapshot(**overrides):
+    base = {
+        "consumer_id": "ava",
+        "source_event_id": 42,
+        "source_task_id": "t_source00",
+        "source_event_kind": "blocked",
+        "source_event_created_at": 100,
+        "action_kind": "supervise_exception",
+        "state": "pending",
+        "classification": "pending",
+        "attempts": 0,
+        "max_attempts": 3,
+        "lease_owner": None,
+        "lease_expires": None,
+        "lease_overdue": False,
+        "next_attempt_at": 100,
+        "retry_due": True,
+        "last_error": None,
+        "action_task_id": None,
+        "started_at": None,
+        "started_event_id": None,
+        "acked_at": None,
+        "receipt_payload": None,
+        "receipt_ambiguous": False,
+        "event_age_seconds": 20,
+        "event_to_started_seconds": None,
+        "event_to_ack_seconds": None,
+    }
+    base.update(overrides)
+    return base
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -773,3 +805,53 @@ def test_severity_at_or_above_uses_threshold_semantics():
     assert kd.severity_at_or_above("error", "critical") is False
     assert kd.severity_at_or_above("mystery", "warning") is False
     assert kd.severity_at_or_above("warning", None) is True
+
+
+@pytest.mark.parametrize(
+    ("classification", "state", "kind", "severity"),
+    [
+        ("pending", "pending", "supervisor_pending", "warning"),
+        ("leased", "leased", "supervisor_leased", "warning"),
+        ("retry", "pending", "supervisor_retry", "error"),
+        ("lease_expired", "leased", "supervisor_lease_expired", "error"),
+        ("dead_letter", "dead_letter", "supervisor_dead_letter", "critical"),
+        ("source_missing", "pending", "supervisor_source_missing", "critical"),
+    ],
+)
+def test_supervisor_snapshot_maps_to_active_diagnostic(
+    classification, state, kind, severity
+):
+    snapshot = _supervisor_snapshot(
+        classification=classification,
+        state=state,
+        action_task_id="t_action00" if state == "leased" else None,
+        event_to_started_seconds=7 if state == "leased" else None,
+    )
+    diagnostic = kd.supervisor_snapshot_diagnostic(snapshot)
+    assert diagnostic is not None
+    assert diagnostic.kind == kind
+    assert diagnostic.severity == severity
+    assert diagnostic.data["source_event_id"] == 42
+    assert diagnostic.data["event_to_started_seconds"] == snapshot[
+        "event_to_started_seconds"
+    ]
+    assert diagnostic.data["action_task_id"] == snapshot["action_task_id"]
+
+
+def test_supervisor_healthy_ack_is_silent_but_bad_receipt_is_critical():
+    healthy = _supervisor_snapshot(
+        state="acked",
+        classification="acked",
+        action_task_id="t_action00",
+        acked_at=120,
+        event_to_ack_seconds=20,
+        receipt_payload={"outcome": "acted", "action_event_id": 99},
+    )
+    assert kd.supervisor_snapshot_diagnostic(healthy) is None
+
+    invalid = dict(healthy, receipt_payload=None)
+    diagnostic = kd.supervisor_snapshot_diagnostic(invalid)
+    assert diagnostic is not None
+    assert diagnostic.kind == "supervisor_receipt_invalid"
+    assert diagnostic.severity == "critical"
+    assert diagnostic.data["event_to_ack_seconds"] == 20

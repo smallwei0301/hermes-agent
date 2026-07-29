@@ -5,6 +5,7 @@ consumer delivery state (lease/retry/ACK/dead-letter) keyed by event id.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -139,6 +140,321 @@ def _read_action(
         (consumer_id, int(event_id), action_kind),
     ).fetchone()
     return ExceptionAction.from_row(row) if row is not None else None
+
+
+_CANONICAL_RECEIPT_KEYS = frozenset(
+    {
+        "consumer_id",
+        "event_id",
+        "source_event_id",
+        "source_event_kind",
+        "action_task_id",
+        "started_event_id",
+        "action_event_id",
+        "outcome",
+        "summary",
+        "source_status",
+    }
+)
+
+
+def _is_attributed_post_fence_action_event(
+    conn,
+    *,
+    action_event_id: int,
+    started_event_id: int,
+    action_assignee: str,
+    action_event_rows: Optional[dict[int, Any]] = None,
+) -> bool:
+    if action_event_rows is None:
+        candidate = conn.execute(
+            "SELECT e.id, e.kind, e.payload, t.created_by FROM task_events AS e "
+            "LEFT JOIN tasks AS t ON t.id = e.task_id WHERE e.id = ?",
+            (action_event_id,),
+        ).fetchone()
+    else:
+        candidate = action_event_rows.get(action_event_id)
+    if candidate is None or int(candidate["id"]) <= started_event_id:
+        return False
+    if candidate["kind"] == "created":
+        return str(candidate["created_by"] or "") == action_assignee
+    if candidate["kind"] != "commented":
+        return False
+    try:
+        event_payload = json.loads(candidate["payload"] or "{}")
+    except (TypeError, ValueError):
+        return False
+    return (
+        isinstance(event_payload, dict)
+        and type(event_payload.get("author")) is str
+        and event_payload["author"] == action_assignee
+    )
+
+
+def validate_supervision_receipt(
+    conn,
+    *,
+    payload: Any,
+    receipt_task_id: str,
+    action: ExceptionAction,
+    source_task_id: str,
+    source_event_kind: str,
+    action_assignee: str,
+    action_event_rows: Optional[dict[int, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Return an exact, semantically re-proven receipt or ``None``."""
+    if not isinstance(payload, dict) or set(payload) != _CANONICAL_RECEIPT_KEYS:
+        return None
+    string_fields = (
+        "consumer_id",
+        "source_event_kind",
+        "action_task_id",
+        "outcome",
+        "summary",
+    )
+    if any(type(payload.get(key)) is not str for key in string_fields):
+        return None
+    if any(not payload[key].strip() for key in string_fields):
+        return None
+    if (
+        type(payload.get("event_id")) is not int
+        or type(payload.get("source_event_id")) is not int
+        or type(payload.get("started_event_id")) is not int
+        or payload["event_id"] != action.event_id
+        or payload["source_event_id"] != action.event_id
+        or payload["consumer_id"] != action.consumer_id
+        or payload["action_task_id"] != action.action_task_id
+        or payload["started_event_id"] != action.started_event_id
+        or payload["source_event_kind"] != source_event_kind
+        or receipt_task_id != source_task_id
+        or len(payload["summary"]) > 2000
+        or not action_assignee
+    ):
+        return None
+    source_status = payload["source_status"]
+    if source_status is not None and type(source_status) is not str:
+        return None
+    outcome = payload["outcome"]
+    action_event_id = payload["action_event_id"]
+    if outcome == "waiting_human":
+        if action_event_id is not None or source_status != "blocked":
+            return None
+    elif outcome == "acted":
+        if (
+            type(action_event_id) is not int
+            or action.started_event_id is None
+            or not _is_attributed_post_fence_action_event(
+                conn,
+                action_event_id=action_event_id,
+                started_event_id=action.started_event_id,
+                action_assignee=action_assignee,
+                action_event_rows=action_event_rows,
+            )
+        ):
+            return None
+    else:
+        return None
+    return dict(payload)
+
+
+def list_exception_action_snapshots(
+    conn,
+    *,
+    consumer_id: Optional[str] = None,
+    now: Optional[int] = None,
+) -> list[dict[str, Any]]:
+    """Return read-only delivery diagnostics joined to canonical events."""
+
+    ensure_supervisor_schema(conn)
+    now_ts = int(time.time()) if now is None else int(now)
+    where = ""
+    params: tuple[Any, ...] = ()
+    if consumer_id is not None:
+        where = "WHERE a.consumer_id = ?"
+        params = (consumer_id,)
+    rows = conn.execute(
+        "SELECT a.*, e.task_id AS source_task_id, "
+        "e.kind AS source_event_kind, e.created_at AS source_event_created_at, "
+        "review.assignee AS action_task_assignee "
+        "FROM task_event_actions AS a "
+        "LEFT JOIN task_events AS e ON e.id = a.event_id "
+        "LEFT JOIN tasks AS review ON review.id = a.action_task_id "
+        f"{where} ORDER BY a.consumer_id, a.event_id",
+        params,
+    ).fetchall()
+
+    receipts: dict[tuple[str, str, int, str], list[dict[str, Any]]] = {}
+    for receipt_row in conn.execute(
+        "SELECT task_id, payload FROM task_events "
+        "WHERE kind = 'supervision_ack' ORDER BY id"
+    ):
+        try:
+            payload = json.loads(receipt_row["payload"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        consumer = payload.get("consumer_id")
+        event_id = payload.get("event_id")
+        action_task_id = payload.get("action_task_id")
+        if (
+            type(consumer) is not str
+            or not consumer
+            or type(event_id) is not int
+            or type(action_task_id) is not str
+            or not action_task_id
+        ):
+            continue
+        key = (
+            str(receipt_row["task_id"]),
+            consumer,
+            event_id,
+            action_task_id,
+        )
+        receipts.setdefault(key, []).append(payload)
+
+    action_event_ids = sorted(
+        {
+            payload["action_event_id"]
+            for candidates in receipts.values()
+            for payload in candidates
+            if type(payload.get("action_event_id")) is int
+        }
+    )
+    action_event_rows: dict[int, Any] = {}
+    for offset in range(0, len(action_event_ids), 500):
+        chunk = action_event_ids[offset : offset + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for event_row in conn.execute(
+            "SELECT e.id, e.kind, e.payload, t.created_by FROM task_events AS e "
+            "LEFT JOIN tasks AS t ON t.id = e.task_id "
+            f"WHERE e.id IN ({placeholders})",
+            tuple(chunk),
+        ):
+            action_event_rows[int(event_row["id"])] = event_row
+
+    snapshots: list[dict[str, Any]] = []
+    for row in rows:
+        state = str(row["state"])
+        source_created = (
+            int(row["source_event_created_at"])
+            if row["source_event_created_at"] is not None
+            else None
+        )
+        started_at = (
+            int(row["started_at"]) if row["started_at"] is not None else None
+        )
+        acked_at = int(row["acked_at"]) if row["acked_at"] is not None else None
+        lease_expires = (
+            int(row["lease_expires"])
+            if row["lease_expires"] is not None
+            else None
+        )
+        next_attempt_at = (
+            int(row["next_attempt_at"])
+            if row["next_attempt_at"] is not None
+            else None
+        )
+        attempts = int(row["attempts"])
+        source_missing = row["source_task_id"] is None
+        lease_overdue = (
+            state == "leased"
+            and lease_expires is not None
+            and lease_expires <= now_ts
+        )
+        retry_due = (
+            state == "pending"
+            and next_attempt_at is not None
+            and next_attempt_at <= now_ts
+        )
+        if source_missing:
+            classification = "source_missing"
+        elif state == "dead_letter":
+            classification = "dead_letter"
+        elif lease_overdue:
+            classification = "lease_expired"
+        elif state == "pending" and attempts > 0:
+            classification = "retry"
+        else:
+            classification = state
+        action_task_id = row["action_task_id"]
+        started_event_id = (
+            int(row["started_event_id"])
+            if row["started_event_id"] is not None
+            else None
+        )
+        receipt_candidates = (
+            receipts.get(
+                (
+                    str(row["source_task_id"]),
+                    str(row["consumer_id"]),
+                    int(row["event_id"]),
+                    str(action_task_id),
+                ),
+                [],
+            )
+            if action_task_id is not None and not source_missing
+            else []
+        )
+        receipt_matches: list[dict[str, Any]] = []
+        if not source_missing:
+            snapshot_action = ExceptionAction.from_row(row)
+            for payload in receipt_candidates:
+                validated = validate_supervision_receipt(
+                    conn,
+                    payload=payload,
+                    receipt_task_id=str(row["source_task_id"]),
+                    action=snapshot_action,
+                    source_task_id=str(row["source_task_id"]),
+                    source_event_kind=str(row["source_event_kind"]),
+                    action_assignee=str(row["action_task_assignee"] or ""),
+                    action_event_rows=action_event_rows,
+                )
+                if validated is not None:
+                    receipt_matches.append(validated)
+        receipt_payload = receipt_matches[0] if len(receipt_matches) == 1 else None
+        snapshots.append(
+            {
+                "consumer_id": str(row["consumer_id"]),
+                "source_event_id": int(row["event_id"]),
+                "source_task_id": row["source_task_id"],
+                "source_event_kind": row["source_event_kind"],
+                "source_event_created_at": source_created,
+                "action_kind": str(row["action_kind"]),
+                "state": state,
+                "classification": classification,
+                "attempts": attempts,
+                "max_attempts": int(row["max_attempts"]),
+                "lease_owner": row["lease_owner"],
+                "lease_expires": lease_expires,
+                "lease_overdue": lease_overdue,
+                "next_attempt_at": next_attempt_at,
+                "retry_due": retry_due,
+                "last_error": row["last_error"],
+                "action_task_id": action_task_id,
+                "started_at": started_at,
+                "started_event_id": started_event_id,
+                "acked_at": acked_at,
+                "receipt_payload": receipt_payload,
+                "receipt_ambiguous": len(receipt_matches) > 1,
+                "event_age_seconds": (
+                    max(0, now_ts - source_created)
+                    if source_created is not None
+                    else None
+                ),
+                "event_to_started_seconds": (
+                    max(0, started_at - source_created)
+                    if started_at is not None and source_created is not None
+                    else None
+                ),
+                "event_to_ack_seconds": (
+                    max(0, acked_at - source_created)
+                    if acked_at is not None and source_created is not None
+                    else None
+                ),
+            }
+        )
+    return snapshots
 
 
 def materialize_exception_actions(
@@ -387,6 +703,7 @@ def ack_supervision_action(
     outcome: str,
     action_event_id: Optional[int],
     summary: str,
+    expected_runtime_profile: Optional[str] = None,
     now: Optional[int] = None,
 ) -> ExceptionAction:
     """ACK only after a fresh context read and a verifiable durable outcome."""
@@ -394,6 +711,13 @@ def ack_supervision_action(
     action_task_id = str(action_task_id or "").strip()
     outcome = str(outcome or "").strip()
     summary = str(summary or "").strip()
+    runtime_profile = (
+        str(expected_runtime_profile or "").strip()
+        if expected_runtime_profile is not None
+        else None
+    )
+    if expected_runtime_profile is not None and not runtime_profile:
+        raise ValueError("expected runtime profile must be non-empty")
     if not consumer_id or not action_task_id:
         raise ValueError("consumer_id and action_task_id are required")
     if outcome not in {"acted", "waiting_human"}:
@@ -420,26 +744,51 @@ def ack_supervision_action(
         ).fetchone()
         if source_event is None:
             raise RuntimeError("supervision source event disappeared")
+        if runtime_profile is not None:
+            runtime_task = conn.execute(
+                "SELECT status, assignee FROM tasks WHERE id = ?",
+                (action_task_id,),
+            ).fetchone()
+            if (
+                action.state != "leased"
+                or action.lease_expires is None
+                or action.lease_expires <= now
+                or runtime_task is None
+                or runtime_task["status"] != "running"
+                or runtime_task["assignee"] != runtime_profile
+            ):
+                raise RuntimeError(
+                    "supervision ACK runtime authorization is no longer active"
+                )
+        action_task = conn.execute(
+            "SELECT assignee FROM tasks WHERE id = ?",
+            (action_task_id,),
+        ).fetchone()
+        if action_task is None:
+            raise RuntimeError("supervision review card disappeared")
         if action.state == "acked":
             receipt_rows = conn.execute(
-                "SELECT payload FROM task_events WHERE task_id = ? "
+                "SELECT task_id, payload FROM task_events WHERE task_id = ? "
                 "AND kind = 'supervision_ack'",
                 (source_event["task_id"],),
             ).fetchall()
-            matching = []
+            matching: list[dict[str, Any]] = []
             for receipt_row in receipt_rows:
                 try:
-                    receipt = __import__("json").loads(
-                        receipt_row["payload"] or "{}"
-                    )
+                    candidate_receipt = json.loads(receipt_row["payload"] or "{}")
                 except (TypeError, ValueError):
                     continue
-                if (
-                    receipt.get("consumer_id") == consumer_id
-                    and receipt.get("event_id") == event_id
-                    and receipt.get("action_task_id") == action_task_id
-                ):
-                    matching.append(receipt)
+                validated = validate_supervision_receipt(
+                    conn,
+                    payload=candidate_receipt,
+                    receipt_task_id=str(receipt_row["task_id"]),
+                    action=action,
+                    source_task_id=str(source_event["task_id"]),
+                    source_event_kind=str(source_event["kind"]),
+                    action_assignee=str(action_task["assignee"] or ""),
+                )
+                if validated is not None:
+                    matching.append(validated)
             if len(matching) != 1:
                 raise RuntimeError("canonical supervision receipt is missing or ambiguous")
             receipt = matching[0]
@@ -466,12 +815,6 @@ def ack_supervision_action(
             "SELECT status, block_kind FROM tasks WHERE id = ?",
             (source_event["task_id"],),
         ).fetchone()
-        action_task = conn.execute(
-            "SELECT assignee FROM tasks WHERE id = ?",
-            (action_task_id,),
-        ).fetchone()
-        if action_task is None:
-            raise RuntimeError("supervision review card disappeared")
 
         verified_action_event_id: Optional[int] = None
         if outcome == "waiting_human":
@@ -488,34 +831,18 @@ def ack_supervision_action(
         else:
             if action_event_id is None:
                 raise ValueError("acted outcome requires action_event_id")
-            candidate = conn.execute(
-                "SELECT e.id, e.task_id, e.kind, e.payload, e.created_at, "
-                "t.created_by FROM task_events e "
-                "LEFT JOIN tasks t ON t.id = e.task_id WHERE e.id = ?",
-                (int(action_event_id),),
-            ).fetchone()
-            if (
-                candidate is None
-                or int(candidate["id"]) <= action.started_event_id
+            assignee = str(action_task["assignee"] or "")
+            if not _is_attributed_post_fence_action_event(
+                conn,
+                action_event_id=int(action_event_id),
+                started_event_id=action.started_event_id,
+                action_assignee=assignee,
             ):
                 raise RuntimeError(
-                    "action event does not follow the fresh context read"
+                    "action_event_id does not follow the fresh context or is not "
+                    "attributable to the review assignee"
                 )
-            assignee = str(action_task["assignee"] or "")
-            attributed = False
-            if candidate["kind"] == "created":
-                attributed = str(candidate["created_by"] or "") == assignee
-            elif candidate["kind"] == "commented":
-                try:
-                    payload = __import__("json").loads(candidate["payload"] or "{}")
-                except (TypeError, ValueError):
-                    payload = {}
-                attributed = str(payload.get("author") or "") == assignee
-            if not attributed:
-                raise RuntimeError(
-                    "action_event_id is not a concrete event attributable to the review assignee"
-                )
-            verified_action_event_id = int(candidate["id"])
+            verified_action_event_id = int(action_event_id)
 
         cur = conn.execute(
             "UPDATE task_event_actions SET state = 'acked', lease_owner = NULL, "

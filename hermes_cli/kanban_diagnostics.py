@@ -1000,6 +1000,130 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
     )]
 
 
+def supervisor_snapshot_diagnostic(snapshot: dict[str, Any]) -> Optional[Diagnostic]:
+    """Map one durable delivery snapshot to an active operator diagnostic."""
+
+    classification = str(snapshot.get("classification") or "")
+    state = str(snapshot.get("state") or "")
+    if classification == "acked" and state == "acked":
+        if (
+            snapshot.get("receipt_payload") is not None
+            and not snapshot.get("receipt_ambiguous", False)
+        ):
+            return None
+        classification = "receipt_invalid"
+
+    specs = {
+        "pending": (
+            "supervisor_pending",
+            "warning",
+            "Exception supervision pending",
+        ),
+        "leased": (
+            "supervisor_leased",
+            "warning",
+            "Exception supervision leased",
+        ),
+        "retry": (
+            "supervisor_retry",
+            "error",
+            "Exception supervision retry scheduled",
+        ),
+        "lease_expired": (
+            "supervisor_lease_expired",
+            "error",
+            "Exception supervision lease expired",
+        ),
+        "dead_letter": (
+            "supervisor_dead_letter",
+            "critical",
+            "Exception supervision dead-lettered",
+        ),
+        "source_missing": (
+            "supervisor_source_missing",
+            "critical",
+            "Exception supervision source event missing",
+        ),
+        "receipt_invalid": (
+            "supervisor_receipt_invalid",
+            "critical",
+            "Exception supervision receipt invalid",
+        ),
+    }
+    spec = specs.get(classification)
+    if spec is None:
+        return None
+    kind, severity, title = spec
+    source_event_id = snapshot.get("source_event_id")
+    action_task_id = snapshot.get("action_task_id")
+    detail = (
+        f"Consumer {snapshot.get('consumer_id')!r} delivery for event "
+        f"{source_event_id!r} is {classification}. Attempts "
+        f"{snapshot.get('attempts', 0)}/{snapshot.get('max_attempts', '?')}; "
+        f"action card {action_task_id or '(not bound)'}."
+    )
+    if snapshot.get("last_error"):
+        detail += f" Last error: {snapshot['last_error']}"
+    actions = [
+        DiagnosticAction(
+            kind="cli_hint",
+            label="Inspect supervisor delivery state",
+            payload={"command": "hermes kanban diagnostics --json"},
+            suggested=severity in {"error", "critical"},
+        )
+    ]
+    first_seen = int(snapshot.get("source_event_created_at") or 0)
+    last_seen = int(
+        snapshot.get("acked_at")
+        or snapshot.get("started_at")
+        or snapshot.get("source_event_created_at")
+        or 0
+    )
+    return Diagnostic(
+        kind=kind,
+        severity=severity,
+        title=title,
+        detail=detail,
+        actions=actions,
+        first_seen_at=first_seen,
+        last_seen_at=last_seen,
+        count=max(1, int(snapshot.get("attempts") or 0)),
+        data=dict(snapshot),
+    )
+
+
+def compute_supervisor_diagnostics(
+    conn,
+    *,
+    consumer_id: Optional[str] = None,
+    now: Optional[int] = None,
+) -> dict[str, list[Diagnostic]]:
+    """Return active supervisor diagnostics grouped by source task/event."""
+
+    from hermes_cli import kanban_supervisor as supervisor
+
+    grouped: dict[str, list[Diagnostic]] = {}
+    for snapshot in supervisor.list_exception_action_snapshots(
+        conn, consumer_id=consumer_id, now=now
+    ):
+        diagnostic = supervisor_snapshot_diagnostic(snapshot)
+        if diagnostic is None:
+            continue
+        key = snapshot.get("source_task_id") or (
+            f"event:{snapshot.get('source_event_id')}"
+        )
+        grouped.setdefault(str(key), []).append(diagnostic)
+    severity_idx = {s: i for i, s in enumerate(SEVERITY_ORDER)}
+    for diagnostics in grouped.values():
+        diagnostics.sort(
+            key=lambda d: (
+                -severity_idx.get(d.severity, -1),
+                -d.last_seen_at,
+            )
+        )
+    return grouped
+
+
 # Registry — order matters: rules higher on the list render first when
 # severity ties. Add new rules here.
 _RULES: list[RuleFn] = [
@@ -1025,6 +1149,13 @@ DIAGNOSTIC_KINDS = (
     "stuck_in_blocked",
     "block_unblock_cycling",
     "stranded_in_ready",
+    "supervisor_pending",
+    "supervisor_leased",
+    "supervisor_retry",
+    "supervisor_lease_expired",
+    "supervisor_dead_letter",
+    "supervisor_source_missing",
+    "supervisor_receipt_invalid",
 )
 
 

@@ -1921,6 +1921,15 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
                     if dl:
                         diags_by_task[tid] = dl
 
+        supervisor_by_task = kd.compute_supervisor_diagnostics(conn)
+        if getattr(args, "task", None):
+            supervisor_diags = supervisor_by_task.get(args.task, [])
+            if supervisor_diags:
+                diags_by_task.setdefault(args.task, []).extend(supervisor_diags)
+        else:
+            for tid, supervisor_diags in supervisor_by_task.items():
+                diags_by_task.setdefault(tid, []).extend(supervisor_diags)
+
         # Severity filter.
         sev = getattr(args, "severity", None)
         if sev:

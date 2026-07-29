@@ -261,7 +261,10 @@ _LEGACY_TOOLSET_MAP = {
 # Hot callers (gateway runner, AIAgent.__init__) invoke this on every turn
 # with quiet_mode=True; caching avoids ~7 ms of registry walking + schema
 # filtering + check_fn probing per call. Only active when quiet_mode=True
-# because quiet_mode=False has stdout side effects (tool-selection prints).
+# and no dispatcher task scope exists. Worker-scoped schemas include
+# authorization-sensitive tools whose availability depends on exact task,
+# profile, lease, and live DB state; caching those across turns/workers can
+# leak a tool definition to the wrong principal.
 #
 # Invalidation happens transparently via the registry's _generation counter,
 # which bumps on register() / deregister() / register_toolset_alias(). The
@@ -317,7 +320,11 @@ def get_tool_definitions(
     # user-visible config edits that affect dynamic schemas (execute_code
     # mode, discord action allowlist, etc.) without needing an explicit
     # invalidate hook on every config-writer.
-    if quiet_mode:
+    worker_scoped = bool(os.environ.get("HERMES_KANBAN_TASK")) and not (
+        _is_delegated_child_context()
+    )
+    use_schema_cache = quiet_mode and not worker_scoped
+    if use_schema_cache:
         try:
             from hermes_cli.config import get_config_path
             cfg_path = get_config_path()
@@ -346,7 +353,7 @@ def get_tool_definitions(
 
     result = _compute_tool_definitions(enabled_toolsets, disabled_toolsets, quiet_mode,
                                        skip_tool_search_assembly=skip_tool_search_assembly)
-    if quiet_mode:
+    if use_schema_cache:
         # Cache the freshly-computed list, but hand callers a shallow copy so
         # downstream mutations (e.g. run_agent appending memory/LCM tool
         # schemas to self.tools) don't poison the cache. Without this, a

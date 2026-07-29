@@ -225,3 +225,71 @@ def test_shadow_tick_materializes_without_claiming_or_creating_card(
         ("materialize", "ava:exception-supervisor"),
         ("close", "shadow"),
     ]
+
+
+def test_real_shadow_ticks_only_materialize_once_without_action_effects(
+    tmp_path: Path,
+) -> None:
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_supervisor as supervisor
+
+    db = tmp_path / "shadow.db"
+    kb.init_db(db)
+    with kb.connect_closing(db) as conn:
+        source_id = kb.create_task(conn, title="source", assignee="builder")
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', block_kind = 'needs_input' "
+                "WHERE id = ?",
+                (source_id,),
+            )
+            kb._append_event(
+                conn,
+                source_id,
+                "blocked",
+                {"kind": "needs_input", "reason": "owner approval"},
+            )
+
+    class RealKB:
+        DEFAULT_BOARD = "default"
+
+        @staticmethod
+        def list_boards(*, include_archived: bool):
+            assert include_archived is False
+            return [{"slug": "shadow", "db_path": str(db)}]
+
+        @staticmethod
+        def connect(*, board: str):
+            assert board == "shadow"
+            return kb.connect(db)
+
+    kwargs = {
+        "assignee": "",
+        "consumer_id": "ava:exception-supervisor",
+        "lease_owner": "gateway:ava:shadow",
+        "skills": [],
+        "mode": "shadow",
+    }
+    first = _run_exception_supervisor_tick(RealKB, supervisor, **kwargs)
+    second = _run_exception_supervisor_tick(RealKB, supervisor, **kwargs)
+
+    assert first == 1
+    assert second == 0
+    with kb.connect_closing(db) as conn:
+        row = conn.execute(
+            "SELECT state, attempts, action_task_id, acked_at "
+            "FROM task_event_actions"
+        ).fetchone()
+        assert row is not None
+        assert dict(row) == {
+            "state": "pending",
+            "attempts": 0,
+            "action_task_id": None,
+            "acked_at": None,
+        }
+        tasks = conn.execute("SELECT id FROM tasks ORDER BY id").fetchall()
+        assert [task["id"] for task in tasks] == [source_id]
+        receipts = conn.execute(
+            "SELECT COUNT(*) AS n FROM task_events WHERE kind = 'supervision_ack'"
+        ).fetchone()
+        assert receipts is not None and int(receipts["n"]) == 0

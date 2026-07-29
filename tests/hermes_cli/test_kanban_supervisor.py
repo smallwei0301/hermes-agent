@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_diagnostics as kd
 from hermes_cli import kanban_supervisor as sup
 
 
@@ -597,6 +600,38 @@ def test_supervision_ack_requires_started_context_and_concrete_action(
             "AND kind = 'supervision_ack' ORDER BY id DESC LIMIT 1",
             (source_id,),
         ).fetchone()
+        forged_payload = json.loads(receipt["payload"])
+        mallory_id = kb.create_task(
+            conn, title="unattributed action", assignee="mallory", created_by="mallory"
+        )
+        mallory_event = conn.execute(
+            "SELECT id FROM task_events WHERE task_id = ? AND kind = 'created'",
+            (mallory_id,),
+        ).fetchone()
+        assert mallory_event is not None
+        forged_payload["action_event_id"] = int(mallory_event["id"])
+        with kb.write_txn(conn):
+            conn.execute(
+                "DELETE FROM task_events WHERE task_id = ? "
+                "AND kind = 'supervision_ack'",
+                (source_id,),
+            )
+            kb._append_event(conn, source_id, "supervision_ack", forged_payload)
+        try:
+            sup.ack_supervision_action(
+                conn,
+                consumer_id="ava",
+                event_id=event_id,
+                action_task_id=leased.action_task_id,
+                outcome="acted",
+                action_event_id=int(mallory_event["id"]),
+                summary="created a recovery card",
+                now=1_004,
+            )
+        except RuntimeError as exc:
+            assert "canonical" in str(exc).lower()
+        else:  # pragma: no cover
+            raise AssertionError("unattributed forged receipt replay was accepted")
 
     assert acked.state == "acked" and acked.acked_at == 1_003
     payload = json.loads(receipt["payload"])
@@ -732,3 +767,282 @@ def test_reclaimed_card_requires_fresh_show_and_rejects_late_ack(
     assert reclaimed.action_task_id == first.action_task_id
     assert reclaimed.started_at is None
     assert reclaimed.started_event_id is None
+
+
+def test_delivery_snapshots_expose_state_latency_and_action_reference(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "kanban.db"
+    kb.init_db(db)
+    base = int(time.time())
+    with kb.connect_closing(db) as conn:
+        source_id = kb.create_task(conn, title="source", assignee="builder")
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', block_kind = 'needs_input' "
+                "WHERE id = ?",
+                (source_id,),
+            )
+        event_id = _event(
+            conn,
+            source_id,
+            "blocked",
+            {"kind": "needs_input", "reason": "owner approval"},
+        )
+        sup.materialize_exception_actions(conn, consumer_id="ava", now=base)
+        pending = sup.list_exception_action_snapshots(
+            conn, consumer_id="ava", now=base
+        )
+        pending_diags = kd.compute_supervisor_diagnostics(
+            conn, consumer_id="ava", now=base
+        )
+
+        handler = sup.make_exception_review_card_handler(conn, assignee="ava")
+        leased = sup.run_exception_supervisor_once(
+            conn,
+            consumer_id="ava",
+            lease_owner="gateway:ava",
+            handler=handler,
+            now=base + 1,
+            lease_seconds=30,
+        )
+        assert leased is not None and leased.action_task_id
+        assert sup.mark_supervision_started(
+            conn, action_task_id=leased.action_task_id, now=base + 2
+        )
+        active = sup.list_exception_action_snapshots(
+            conn, consumer_id="ava", now=base + 3
+        )
+        active_diags = kd.compute_supervisor_diagnostics(
+            conn, consumer_id="ava", now=base + 3
+        )
+        sup.ack_supervision_action(
+            conn,
+            consumer_id="ava",
+            event_id=event_id,
+            action_task_id=leased.action_task_id,
+            outcome="waiting_human",
+            action_event_id=None,
+            summary="owner approval still required",
+            now=base + 4,
+        )
+        acked = sup.list_exception_action_snapshots(
+            conn, consumer_id="ava", now=base + 5
+        )
+        acked_diags = kd.compute_supervisor_diagnostics(
+            conn, consumer_id="ava", now=base + 5
+        )
+
+    assert len(pending) == 1
+    assert pending[0]["classification"] == "pending"
+    assert pending[0]["source_task_id"] == source_id
+    assert pending[0]["source_event_id"] == event_id
+    assert pending[0]["source_event_kind"] == "blocked"
+    assert pending[0]["action_task_id"] is None
+    assert pending[0]["event_to_started_seconds"] is None
+    assert pending[0]["event_to_ack_seconds"] is None
+    assert [d.kind for d in pending_diags[source_id]] == ["supervisor_pending"]
+
+    assert len(active) == 1
+    assert active[0]["classification"] == "leased"
+    assert active[0]["action_task_id"] == leased.action_task_id
+    assert active[0]["started_event_id"] is not None
+    assert active[0]["event_to_started_seconds"] is not None
+    assert active[0]["lease_overdue"] is False
+    assert [d.kind for d in active_diags[source_id]] == ["supervisor_leased"]
+
+    assert len(acked) == 1
+    assert acked[0]["classification"] == "acked"
+    assert acked[0]["action_task_id"] == leased.action_task_id
+    assert acked[0]["event_to_ack_seconds"] is not None
+    assert acked[0]["event_to_ack_seconds"] >= 0
+    assert acked[0]["receipt_payload"]["outcome"] == "waiting_human"
+    assert acked_diags == {}
+
+    canonical_receipt = acked[0]["receipt_payload"]
+    with kb.connect_closing(db) as conn:
+        foreign_id = kb.create_task(conn, title="foreign", assignee="ava")
+        mallory_id = kb.create_task(
+            conn, title="unattributed", assignee="mallory", created_by="mallory"
+        )
+        mallory_event_id = int(
+            conn.execute(
+                "SELECT id FROM task_events WHERE task_id = ? AND kind = 'created'",
+                (mallory_id,),
+            ).fetchone()["id"]
+        )
+        pre_fence = dict(canonical_receipt)
+        pre_fence.update(
+            outcome="acted",
+            action_event_id=canonical_receipt["started_event_id"],
+        )
+        unattributed = dict(canonical_receipt)
+        unattributed.update(outcome="acted", action_event_id=mallory_event_id)
+        with kb.write_txn(conn):
+            kb._append_event(conn, foreign_id, "supervision_ack", canonical_receipt)
+            kb._append_event(conn, source_id, "supervision_ack", pre_fence)
+            kb._append_event(conn, source_id, "supervision_ack", unattributed)
+            kb._append_event(
+                conn,
+                source_id,
+                "supervision_ack",
+                {
+                    "consumer_id": "ava",
+                    "event_id": event_id,
+                    "action_task_id": leased.action_task_id,
+                    "outcome": "bogus",
+                },
+            )
+        forged = sup.list_exception_action_snapshots(
+            conn, consumer_id="ava", now=base + 6
+        )
+        forged_diags = kd.compute_supervisor_diagnostics(
+            conn, consumer_id="ava", now=base + 6
+        )
+        canonical_id = conn.execute(
+            "SELECT MIN(id) AS id FROM task_events "
+            "WHERE task_id = ? AND kind = 'supervision_ack'",
+            (source_id,),
+        ).fetchone()["id"]
+        with kb.write_txn(conn):
+            conn.execute("DELETE FROM task_events WHERE id = ?", (canonical_id,))
+        corrupted = sup.list_exception_action_snapshots(
+            conn, consumer_id="ava", now=base + 7
+        )
+        corrupted_diags = kd.compute_supervisor_diagnostics(
+            conn, consumer_id="ava", now=base + 7
+        )
+
+    assert forged[0]["receipt_payload"] == canonical_receipt
+    assert forged[0]["receipt_ambiguous"] is False
+    assert forged_diags == {}
+    assert corrupted[0]["receipt_payload"] is None
+    assert corrupted[0]["receipt_ambiguous"] is False
+    assert [d.kind for d in corrupted_diags[source_id]] == [
+        "supervisor_receipt_invalid"
+    ]
+
+
+def test_restart_fault_reclaims_same_review_card_without_user_message(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "kanban.db"
+    kb.init_db(db)
+    base = int(time.time())
+    with kb.connect_closing(db) as conn:
+        source_id = kb.create_task(conn, title="source", assignee="builder")
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', block_kind = 'needs_input' "
+                "WHERE id = ?",
+                (source_id,),
+            )
+        event_id = _event(
+            conn,
+            source_id,
+            "blocked",
+            {"kind": "needs_input", "reason": "owner approval"},
+        )
+        first = sup.run_exception_supervisor_once(
+            conn,
+            consumer_id="ava",
+            lease_owner="gateway:ava:first",
+            handler=sup.make_exception_review_card_handler(conn, assignee="ava"),
+            now=base,
+            lease_seconds=2,
+        )
+        assert first is not None and first.action_task_id
+        action_task_id = first.action_task_id
+        assert first.attempts == 1
+        # Connection closes here: model an abrupt Gateway loss before receipt ACK.
+
+    with kb.connect_closing(db) as conn:
+        second = sup.run_exception_supervisor_once(
+            conn,
+            consumer_id="ava",
+            lease_owner="gateway:ava:restart",
+            handler=sup.make_exception_review_card_handler(conn, assignee="ava"),
+            now=base + 2,
+            lease_seconds=30,
+        )
+        assert second is not None
+        assert second.action_task_id == action_task_id
+        assert second.attempts == 2
+        assert sup.mark_supervision_started(
+            conn, action_task_id=action_task_id, now=base + 3
+        )
+        sup.ack_supervision_action(
+            conn,
+            consumer_id="ava",
+            event_id=event_id,
+            action_task_id=action_task_id,
+            outcome="waiting_human",
+            action_event_id=None,
+            summary="owner approval still required",
+            now=base + 4,
+        )
+
+    with kb.connect_closing(db) as conn:
+        assert (
+            sup.run_exception_supervisor_once(
+                conn,
+                consumer_id="ava",
+                lease_owner="gateway:ava:second-restart",
+                handler=sup.make_exception_review_card_handler(conn, assignee="ava"),
+                now=base + 5,
+                lease_seconds=30,
+            )
+            is None
+        )
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM tasks WHERE id = ?", (action_task_id,)
+        ).fetchone()
+        assert row is not None and int(row["n"]) == 1
+        receipts = conn.execute(
+            "SELECT COUNT(*) AS n FROM task_events "
+            "WHERE task_id = ? AND kind = 'supervision_ack'",
+            (source_id,),
+        ).fetchone()
+        assert receipts is not None and int(receipts["n"]) == 1
+
+
+def test_cli_diagnostics_json_includes_supervisor_delivery(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from hermes_cli import config as config_module
+    from hermes_cli import kanban as kanban_cli
+
+    db = tmp_path / "kanban.db"
+    kb.init_db(db)
+    with kb.connect_closing(db) as conn:
+        source_id = kb.create_task(conn, title="source", assignee="builder")
+        _event(
+            conn,
+            source_id,
+            "blocked",
+            {"kind": "needs_input", "reason": "owner approval"},
+        )
+        sup.materialize_exception_actions(conn, consumer_id="ava", now=100)
+
+    real_connect_closing = kb.connect_closing
+    monkeypatch.setattr(
+        kb,
+        "connect_closing",
+        lambda *args, **kwargs: real_connect_closing(db),
+    )
+    monkeypatch.setattr(config_module, "load_config", lambda: {})
+
+    rc = kanban_cli._cmd_diagnostics(
+        SimpleNamespace(task=None, severity=None, json=True)
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    source = next(item for item in payload if item["task_id"] == source_id)
+    supervisor_diags = [
+        item
+        for item in source["diagnostics"]
+        if item["kind"] == "supervisor_pending"
+    ]
+    assert len(supervisor_diags) == 1
+    assert supervisor_diags[0]["data"]["source_event_kind"] == "blocked"
+    assert supervisor_diags[0]["data"]["action_task_id"] is None

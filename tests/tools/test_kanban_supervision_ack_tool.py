@@ -2,9 +2,38 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
+
+
+def _tool_names(*, invalidate: bool = True) -> set[str]:
+    import tools.kanban_tools  # noqa: F401 - ensure registration
+    from tools.registry import invalidate_check_fn_cache, registry
+    from toolsets import resolve_toolset
+
+    if invalidate:
+        invalidate_check_fn_cache()
+    schema = registry.get_definitions(set(resolve_toolset("hermes-cli")), quiet=True)
+    return {
+        item["function"]["name"]
+        for item in schema
+        if "function" in item and item["function"].get("name")
+    }
+
+
+def _model_tool_names(*, clear: bool = True) -> set[str]:
+    from model_tools import _clear_tool_defs_cache, get_tool_definitions
+
+    if clear:
+        _clear_tool_defs_cache()
+    schema = get_tool_definitions(enabled_toolsets=["terminal"], quiet_mode=True)
+    return {
+        item["function"]["name"]
+        for item in schema
+        if "function" in item and item["function"].get("name")
+    }
 
 
 @pytest.fixture
@@ -20,6 +49,8 @@ def supervision_worker(monkeypatch, tmp_path):
 
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(kb.kanban_db_path()))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", kb.get_current_board())
     with kb.connect_closing() as conn:
         source_id = kb.create_task(conn, title="failed source", assignee="builder")
         with kb.write_txn(conn):
@@ -43,6 +74,51 @@ def supervision_worker(monkeypatch, tmp_path):
 
     monkeypatch.setenv("HERMES_KANBAN_TASK", card_id)
     return source_id, event_id, card_id
+
+
+def test_receipt_tool_visible_only_for_exact_active_supervision_card(
+    supervision_worker,
+) -> None:
+    assert "kanban_supervision_ack" in _tool_names()
+
+
+def test_receipt_tool_scope_is_not_shared_through_registry_cache(
+    supervision_worker, monkeypatch
+) -> None:
+    assert "kanban_supervision_ack" in _tool_names()
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_foreign")
+    assert "kanban_supervision_ack" not in _tool_names(invalidate=False)
+
+
+def test_receipt_tool_scope_is_not_shared_through_model_schema_cache(
+    supervision_worker, monkeypatch
+) -> None:
+    assert "kanban_supervision_ack" in _model_tool_names()
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_foreign")
+    assert "kanban_supervision_ack" not in _model_tool_names(clear=False)
+
+
+def test_receipt_tool_hidden_from_foreign_dispatcher_worker(
+    supervision_worker, monkeypatch
+) -> None:
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_foreign")
+    assert "kanban_supervision_ack" not in _tool_names()
+
+
+def test_receipt_tool_hidden_after_supervision_lease_expires(
+    supervision_worker,
+) -> None:
+    _, _, card_id = supervision_worker
+    from hermes_cli import kanban_db as kb
+
+    with kb.connect_closing() as conn:
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_event_actions SET lease_expires = 0 "
+                "WHERE action_task_id = ?",
+                (card_id,),
+            )
+    assert "kanban_supervision_ack" not in _tool_names()
 
 
 def test_own_show_marks_supervision_started(supervision_worker) -> None:
@@ -129,4 +205,68 @@ def test_foreign_worker_cannot_ack_supervision_action(
         )
     )
     assert "error" in result
-    assert "matches this worker" in result["error"]
+    assert "authorization" in result["error"]
+
+
+def test_ack_handler_revalidates_profile_status_lease_and_board_scope(
+    supervision_worker, monkeypatch
+) -> None:
+    source_id, event_id, card_id = supervision_worker
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    assert json.loads(kt._handle_show({}))["task"]["id"] == card_id
+    with kb.connect_closing() as conn:
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', block_kind = 'needs_input' "
+                "WHERE id = ?",
+                (source_id,),
+            )
+
+    def attempt(**extra):
+        return json.loads(
+            kt._handle_supervision_ack(
+                {
+                    "source_event_id": event_id,
+                    "outcome": "waiting_human",
+                    "summary": "owner input is still required",
+                    **extra,
+                }
+            )
+        )
+
+    monkeypatch.setenv("HERMES_PROFILE", "rita")
+    assert "authorization" in attempt()["error"]
+    monkeypatch.setenv("HERMES_PROFILE", "ava")
+
+    with kb.connect_closing() as conn:
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (card_id,))
+    assert "authorization" in attempt()["error"]
+
+    with kb.connect_closing() as conn:
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (card_id,))
+            conn.execute(
+                "UPDATE task_event_actions SET lease_expires = 0 "
+                "WHERE action_task_id = ?",
+                (card_id,),
+            )
+    assert "authorization" in attempt()["error"]
+
+    with kb.connect_closing() as conn:
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_event_actions SET lease_expires = ? "
+                "WHERE action_task_id = ?",
+                (int(time.time()) + 60, card_id),
+            )
+    assert "board scope" in attempt(board="other")["error"]
+
+    with kb.connect_closing() as conn:
+        row = conn.execute(
+            "SELECT state FROM task_event_actions WHERE action_task_id = ?",
+            (card_id,),
+        ).fetchone()
+    assert row["state"] == "leased"

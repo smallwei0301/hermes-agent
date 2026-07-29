@@ -152,14 +152,30 @@ _check_fn_cache_lock = threading.Lock()
 
 
 def _check_fn_cached(fn: Callable) -> bool:
-    """Return bool(fn()), TTL-cached across calls.
+    """Return bool(fn()), TTL-cached unless explicitly context-sensitive.
 
-    Exceptions are swallowed as False. A transient False/exception within
+    A check marked ``_hermes_context_sensitive = True`` is an authorization
+    predicate whose answer depends on per-request identity (task/profile/env).
+    It is evaluated every time and never receives last-good grace; sharing a
+    cached True across contexts would expose tools to the wrong principal.
+
+    Other exceptions are swallowed as False. A transient False/exception within
     ``_CHECK_FN_FAILURE_GRACE_SECONDS`` of the last True is suppressed (the
     last-good True is returned and the failure is NOT cached, so the next call
     re-probes) to keep flaky external checks (Docker daemon busy, socket
     contention, probe timeout) from silently stripping tools mid-session.
     """
+    if getattr(fn, "_hermes_context_sensitive", False):
+        try:
+            return bool(fn())
+        except Exception:
+            logger.warning(
+                "context-sensitive check_fn %s raised; failing closed",
+                getattr(fn, "__qualname__", fn),
+                exc_info=True,
+            )
+            return False
+
     now = time.monotonic()
     with _check_fn_cache_lock:
         cached = _check_fn_cache.get(fn)

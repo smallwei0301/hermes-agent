@@ -102,6 +102,91 @@ def test_external_gate_writer_commit_is_durable_and_exactly_replayed(
         )
 
 
+def test_external_gate_envelope_field_order_is_deterministic() -> None:
+    """The Writer replay ledger compares the serialized payload byte-for-byte.
+
+    Regression: ``_GATE_FIELDS`` was a ``set``, so the gate dict was built in
+    a per-process-random order. A GitHub redelivery handled by a *different*
+    gateway process therefore serialized the identical evidence in a different
+    key order, tripped the Writer's "request_id was reused with changed
+    ... payload" guard, and returned 503 forever instead of replaying the
+    original durable event.
+    """
+    from gateway import kanban_external_gate as gate_module
+
+    assert isinstance(gate_module._ENVELOPE_FIELDS, tuple)
+    assert isinstance(gate_module._GATE_FIELDS, tuple)
+    # Deterministic order, and no scope fields leak into the durable gate.
+    assert gate_module._GATE_FIELDS == tuple(
+        field
+        for field in gate_module._ENVELOPE_FIELDS
+        if field not in {"board", "task_id", "actor_profile"}
+    )
+    assert set(gate_module._GATE_FIELDS) == set(_gate())
+
+
+def test_external_gate_redelivery_replays_under_shuffled_envelope_order(
+    writer_process,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A redelivery must replay the original event, not fail closed with 503."""
+    import hashlib
+    import random
+
+    from gateway import kanban_external_gate as gate_module
+
+    db_path, _process = writer_process
+    monkeypatch.setattr(
+        gate_module, "_fixed_board_db_path", lambda board: Path(db_path)
+    )
+    client = writer.KanbanWriterClient(
+        db_path,
+        board="tour-platform",
+        actor_profile="ava",
+        source="github-webhook",
+    )
+    task_id = client.mutate(
+        "create_task",
+        {"title": "redelivery", "initial_status": "blocked", "created_by": "ava"},
+        request_id="redelivery-source-task",
+    )
+
+    envelope = dict(_gate())
+    envelope["delivery_id"] = "redelivery-1"
+    envelope.update(
+        {"board": "tour-platform", "task_id": task_id, "actor_profile": "ava"}
+    )
+    identity = {
+        key: envelope[key]
+        for key in ("provider", "route", "delivery_id", "repository", "run_id", "run_attempt")
+    }
+    request_id = "external-gate:" + hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+    first = gate_module.ingest_external_gate_event(
+        event=envelope, request_id=request_id
+    )
+
+    # Simulate a different gateway process: identical evidence, shuffled keys.
+    items = list(envelope.items())
+    random.Random(1337).shuffle(items)
+    shuffled = dict(items)
+    assert list(shuffled) != list(envelope)
+    replay = gate_module.ingest_external_gate_event(
+        event=shuffled, request_id=request_id
+    )
+
+    assert replay == first
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM task_events "
+            "WHERE task_id=? AND kind='external_gate_terminal'",
+            (task_id,),
+        ).fetchone()[0]
+    assert count == 1
+
+
 def test_external_gate_rejects_non_active_source_without_event(plain_db: Path) -> None:
     db_path = plain_db
     with kb.connect(db_path) as conn:

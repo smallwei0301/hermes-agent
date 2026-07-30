@@ -13,7 +13,13 @@ from hermes_cli.kanban_writer import (
     WriterUnavailableError,
 )
 
-_ENVELOPE_FIELDS = {
+# Order matters: the Writer's idempotency ledger compares the serialized
+# payload byte-for-byte on replay. A ``set`` iterates in per-process-random
+# order (string hashing is salted by PYTHONHASHSEED), so a GitHub redelivery
+# handled by a *different* gateway process would serialize identical evidence
+# under a different key order, trip the "request_id was reused with changed
+# ... payload" guard, and 503 forever instead of replaying the durable event.
+_ENVELOPE_FIELDS = (
     "kind",
     "provider",
     "route",
@@ -30,8 +36,11 @@ _ENVELOPE_FIELDS = {
     "head_sha",
     "expected_head_sha",
     "html_url",
-}
-_GATE_FIELDS = _ENVELOPE_FIELDS - {"board", "task_id", "actor_profile"}
+)
+_SCOPE_FIELDS = ("board", "task_id", "actor_profile")
+_GATE_FIELDS = tuple(
+    field for field in _ENVELOPE_FIELDS if field not in _SCOPE_FIELDS
+)
 
 
 def _fixed_board_db_path(board: str) -> Path:
@@ -58,7 +67,7 @@ def _fixed_board_db_path(board: str) -> Path:
 def ingest_external_gate_event(*, event: dict, request_id: str) -> dict[str, Any]:
     """Commit one normalized event and acknowledge only after Writer success."""
 
-    if type(event) is not dict or set(event) != _ENVELOPE_FIELDS:
+    if type(event) is not dict or set(event) != set(_ENVELOPE_FIELDS):
         raise WriterProtocolError("external gate envelope fields are invalid")
     if type(request_id) is not str or not request_id.startswith("external-gate:"):
         raise WriterProtocolError("external gate request identity is invalid")

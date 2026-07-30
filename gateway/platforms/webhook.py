@@ -578,6 +578,8 @@ class WebhookAdapter(BasePlatformAdapter):
     def _route_allows_profile(
         route_config: dict,
         request_profile: Optional[str],
+        *,
+        multiplex_profiles: bool = True,
     ) -> bool:
         """Return whether a route is bound to the URL-selected profile.
 
@@ -593,6 +595,14 @@ class WebhookAdapter(BasePlatformAdapter):
         configured_profile = configured_profile.strip()
         if not configured_profile:
             return False
+        # A standalone gateway already runs inside one profile's isolated
+        # HERMES_HOME. Its route-level profile is the fixed runtime actor for
+        # downstream processing, not a URL multiplexing selector. Requiring
+        # it to equal the synthetic "default" request profile makes every
+        # non-default standalone route unreachable. Multiplex gateways keep
+        # the strict URL/profile equality check below.
+        if not multiplex_profiles:
+            return True
         effective_profile = request_profile or "default"
         return configured_profile == effective_profile
 
@@ -757,13 +767,22 @@ class WebhookAdapter(BasePlatformAdapter):
             return web.json_response(
                 {"error": "Unknown or unconfigured profile"}, status=404
             )
+        assert profile is None or isinstance(profile, str)
 
         if not route_config:
             return web.json_response(
                 {"error": f"Unknown route: {route_name}"}, status=404
             )
 
-        if not self._route_allows_profile(route_config, profile):
+        runner_cfg = getattr(self.gateway_runner, "config", None)
+        multiplex_profiles = bool(
+            getattr(runner_cfg, "multiplex_profiles", False)
+        )
+        if not self._route_allows_profile(
+            route_config,
+            profile,
+            multiplex_profiles=multiplex_profiles,
+        ):
             effective_profile = profile or "default"
             logger.warning(
                 "[webhook] Route %s is not authorized for profile %r",

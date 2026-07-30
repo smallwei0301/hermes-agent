@@ -1915,7 +1915,34 @@ class TestMultiplexProfileWebhookAuthentication:
                 headers=headers,
             )
             assert named_profile.status == 404
+    @pytest.mark.asyncio
+    async def test_profile_bound_route_is_reachable_on_standalone_gateway(self):
+        route_secret = "ava-standalone-route-secret-abc123"
+        adapter = _make_adapter(
+            routes={
+                "gh": {
+                    "profile": "ava",
+                    "secret": route_secret,
+                    "events": ["pull_request"],
+                    "prompt": "PR: {action}",
+                }
+            },
+            host="127.0.0.1",
+        )
+        runner = MagicMock()
+        runner.config.multiplex_profiles = False
+        adapter.gateway_runner = runner  # type: ignore[assignment]
+        body = b'{"action":"opened"}'
+        headers = self._headers(body, route_secret)
 
+        async with TestClient(TestServer(_create_app(adapter))) as cli:
+            accepted = await cli.post(
+                "/webhooks/gh",
+                data=body,
+                headers=headers,
+            )
+            assert accepted.status == 200
+            assert (await accepted.json())["status"] == "ignored"
 
 
 def test_route_profile_validation_fails_closed():

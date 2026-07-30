@@ -914,17 +914,24 @@ class GatewayKanbanWatchersMixin:
                                     user_id=_user_id,
                                     profile=sub_profile or None,
                                 )
-                                # Push adapters use the synthetic MessageEvent path;
-                                # non-push delivery ran before cursor advance above.
+                                # The direct terminal notification was already
+                                # delivered. Mark this synthetic agent wake as
+                                # disposable if the authoritative adapter guard
+                                # finds a live turn after topic recovery and
+                                # stale-lock healing. The decision must happen
+                                # inside handle_message to avoid a TOCTOU race.
                                 await deliver_wake(
                                     adapter,
                                     text=_synth,
                                     session_id=_session_key,
                                     source=_source,
+                                    drop_if_busy=True,
                                 )
                                 logger.info(
-                                    "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
-                                    sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,
+                                    "kanban notifier: offered disposable agent wake for %s "
+                                    "on %s/%s profile=%s events=%s",
+                                    sub["task_id"], platform_str, sub["chat_id"],
+                                    sub_profile or "default", _wake_kinds,
                                 )
                             except Exception as _wk_err:
                                 # Best-effort: the notification itself already

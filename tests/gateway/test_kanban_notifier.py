@@ -2,7 +2,9 @@ import asyncio
 from pathlib import Path
 
 
-from gateway.config import Platform
+from gateway.config import Platform, PlatformConfig
+from gateway.platforms.base import BasePlatformAdapter, SendResult
+from gateway.session import build_session_key
 from gateway.run import GatewayRunner
 from hermes_cli import kanban_db as kb
 
@@ -17,6 +19,56 @@ class RecordingAdapter:
 
     async def handle_message(self, event):
         self.handled.append(event)
+
+
+class GuardAwareRecordingAdapter(BasePlatformAdapter):
+    """Exercise the real authoritative session guard used by push adapters."""
+
+    supports_async_delivery = True
+
+    def __init__(self, *, activate_on_handle=False):
+        super().__init__(PlatformConfig(enabled=True, extra={}), Platform.TELEGRAM)
+        self.sent = []
+        self.handled = []
+        self.activate_on_handle = activate_on_handle
+        self.set_message_handler(self._record_message)
+
+    async def connect(self, *, is_reconnect=False):
+        return True
+
+    async def disconnect(self):
+        return None
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        self.sent.append(
+            {"chat_id": chat_id, "text": content, "metadata": metadata or {}}
+        )
+        return SendResult(success=True)
+
+    async def get_chat_info(self, chat_id):
+        return {"id": chat_id}
+
+    async def _record_message(self, event):
+        self.handled.append(event)
+        return None
+
+    async def handle_message(self, event):
+        if self.activate_on_handle:
+            session_key = build_session_key(
+                event.source,
+                group_sessions_per_user=True,
+                thread_sessions_per_user=False,
+            )
+            owner = asyncio.current_task()
+            assert owner is not None
+            self._active_sessions[session_key] = asyncio.Event()
+            self._session_tasks[session_key] = owner
+        await super().handle_message(event)
+
+
+class DoneOwner:
+    def done(self):
+        return True
 
 
 class DisconnectedAdapters(dict):
@@ -181,10 +233,93 @@ def test_cli_created_terminal_event_wakes_subscribed_dm_without_session_id(
     assert len(adapter.handled) == 1
     wake = adapter.handled[0]
     assert wake.internal is True
+    assert wake.metadata["_drop_if_session_busy"] is True
     assert wake.source.chat_type == "dm"
     assert wake.source.chat_id == "1194327110"
     assert wake.source.user_id == "1194327110"
     assert task_id in wake.text
+
+
+def test_busy_subscribed_dm_gets_notification_without_queuing_delayed_agent_wake(
+    tmp_path,
+    monkeypatch,
+):
+    """A busy controller must not receive a stale synthetic wake after its turn."""
+
+    db_path = tmp_path / "busy-controller-wake.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    kb.init_db()
+
+    conn = kb.connect()
+    try:
+        task_id = kb.create_task(conn, title="Busy controller wake", assignee="worker")
+        kb.add_notify_sub(
+            conn,
+            task_id=task_id,
+            platform="telegram",
+            chat_id="1194327110",
+            notifier_profile="ava",
+        )
+        kb.block_task(conn, task_id, reason="controller is already working")
+    finally:
+        conn.close()
+
+    adapter = GuardAwareRecordingAdapter(activate_on_handle=True)
+    runner = _make_runner(adapter)
+    runner._kanban_notifier_profile = "ava"
+    runner._profile_adapters = {"ava": {Platform.TELEGRAM: adapter}}
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert len(adapter.sent) == 1
+    assert task_id in adapter.sent[0]["text"]
+    assert adapter.handled == []
+    assert adapter._pending_messages == {}
+
+
+def test_stale_busy_guard_is_healed_and_nonbusy_synthetic_wake_runs(
+    tmp_path,
+    monkeypatch,
+):
+    db_path = tmp_path / "stale-controller-wake.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    kb.init_db()
+
+    conn = kb.connect()
+    try:
+        task_id = kb.create_task(conn, title="Stale guard wake", assignee="worker")
+        kb.add_notify_sub(
+            conn,
+            task_id=task_id,
+            platform="telegram",
+            chat_id="1194327110",
+            notifier_profile="ava",
+        )
+        kb.block_task(conn, task_id, reason="stale guard must heal")
+    finally:
+        conn.close()
+
+    adapter = GuardAwareRecordingAdapter()
+    session_key = "agent:main:telegram:dm:1194327110"
+    adapter._active_sessions[session_key] = asyncio.Event()
+    adapter._session_tasks[session_key] = DoneOwner()  # type: ignore[assignment]
+    runner = _make_runner(adapter)
+    runner._kanban_notifier_profile = "ava"
+    runner._profile_adapters = {"ava": {Platform.TELEGRAM: adapter}}
+
+    async def run_and_drain():
+        await _run_one_notifier_tick(monkeypatch, runner)
+        if adapter._background_tasks:
+            await asyncio.gather(*list(adapter._background_tasks))
+
+    asyncio.run(run_and_drain())
+
+    assert len(adapter.sent) == 1
+    assert len(adapter.handled) == 1
+    assert adapter.handled[0].metadata["_drop_if_session_busy"] is True
+    assert adapter._pending_messages == {}
 
 
 def test_kanban_notifier_event_after_empty_prefilter_arrives_next_tick(

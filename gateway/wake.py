@@ -59,13 +59,16 @@ async def deliver_wake(
     text: str,
     session_id: str = "",
     source: Any = None,
+    drop_if_busy: bool = False,
 ) -> None:
     """Deliver a wake turn to the session behind ``adapter``.
 
     ``session_id`` is the RAW session id (the ``X-Hermes-Session-Id`` value /
     ``state.db`` key) — required for non-push adapters. ``source`` is the
     ``SessionSource`` used to build the synthetic event — required for
-    push-capable adapters.
+    push-capable adapters. ``drop_if_busy`` marks an internal push wake as
+    disposable at the adapter's authoritative post-healing session guard;
+    it never changes non-push self-post behavior.
 
     Raises on failure (bad arguments, exhausted retries, HTTP error) so the
     caller can rewind/retry instead of treating the wake as delivered.
@@ -82,6 +85,7 @@ async def deliver_wake(
             message_type=MessageType.TEXT,
             source=source,
             internal=True,
+            metadata={"_drop_if_session_busy": True} if drop_if_busy else {},
         )
         await adapter.handle_message(synth_event)
         return

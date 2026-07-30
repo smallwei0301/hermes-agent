@@ -283,6 +283,10 @@ class WebhookAdapter(BasePlatformAdapter):
                         f"real target (telegram, discord, slack, github_comment, etc.)."
                     )
 
+            sink_error = self._external_gate_route_error(route)
+            if sink_error:
+                raise ValueError(f"[webhook] Route '{name}' {sink_error}")
+
         # client_max_size makes aiohttp enforce the cap on every read path,
         # including Transfer-Encoding: chunked bodies that carry no
         # Content-Length and would otherwise bypass the header check below.
@@ -448,14 +452,25 @@ class WebhookAdapter(BasePlatformAdapter):
         window.append(now)
         return True
 
-    def _record_delivery_id(self, delivery_id: str, now: float) -> bool:
-        """Return True when this delivery should be processed."""
-        seen_at = self._seen_deliveries.get(delivery_id)
+    @staticmethod
+    def _delivery_cache_key(route_name: str, delivery_id: str) -> str:
+        return f"{route_name}\0{delivery_id}"
+
+    def _record_delivery_id(
+        self,
+        delivery_id: str,
+        now: float,
+        *,
+        route_name: str = "",
+    ) -> bool:
+        """Return True when this route-scoped delivery should be processed."""
+        cache_key = self._delivery_cache_key(route_name, delivery_id)
+        seen_at = self._seen_deliveries.get(cache_key)
         if seen_at is not None and now - seen_at < self._idempotency_ttl:
             return False
         if seen_at is not None:
-            self._seen_deliveries.pop(delivery_id, None)
-        self._seen_deliveries[delivery_id] = now
+            self._seen_deliveries.pop(cache_key, None)
+        self._seen_deliveries[cache_key] = now
         if len(self._seen_deliveries) > max(self._rate_limit * 2, 128):
             self._prune_seen_deliveries(now)
         return True
@@ -581,6 +596,153 @@ class WebhookAdapter(BasePlatformAdapter):
         effective_profile = request_profile or "default"
         return configured_profile == effective_profile
 
+    @staticmethod
+    def _external_gate_route_error(route_config: dict) -> Optional[str]:
+        """Return a fail-closed configuration error for an external-gate sink."""
+
+        if "sink" not in route_config:
+            return None
+        if route_config.get("sink") != "kanban_external_gate":
+            return "has an unsupported webhook sink"
+        if route_config.get("deliver_only") or route_config.get("script"):
+            return "cannot combine kanban_external_gate with deliver_only or script"
+        external_gate = route_config.get("external_gate")
+        if not isinstance(external_gate, dict):
+            return "requires an external_gate mapping"
+        required = ("board", "task_id", "repository", "workflow", "expected_head_sha")
+        for key in required:
+            value = external_gate.get(key)
+            if not isinstance(value, str) or not value.strip():
+                return f"requires non-empty external_gate.{key}"
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", external_gate["board"]):
+            return "has invalid external_gate.board"
+        if not re.fullmatch(r"t_[0-9a-f]{8}", external_gate["task_id"]):
+            return "has invalid external_gate.task_id"
+        if not re.fullmatch(
+            r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}",
+            external_gate["repository"],
+        ):
+            return "has invalid external_gate.repository"
+        workflow = external_gate["workflow"]
+        if (
+            workflow != workflow.strip()
+            or len(workflow) > 200
+            or any(ord(char) < 32 for char in workflow)
+        ):
+            return "has invalid external_gate.workflow"
+        raw_expected_sha = external_gate["expected_head_sha"]
+        if raw_expected_sha != raw_expected_sha.strip():
+            return "has malformed external_gate.expected_head_sha"
+        expected_sha = raw_expected_sha.lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", expected_sha):
+            return "has malformed external_gate.expected_head_sha"
+        events = route_config.get("events")
+        if not isinstance(events, list) or events != ["workflow_run"]:
+            return "must allow exactly the workflow_run event"
+        profile = route_config.get("profile", "default")
+        if (
+            not isinstance(profile, str)
+            or profile != profile.strip()
+            or not profile
+            or len(profile) > 128
+        ):
+            return "requires a valid fixed profile"
+        return None
+
+    @staticmethod
+    def _normalize_external_gate_event(
+        *,
+        route_name: str,
+        route_config: dict,
+        payload: dict,
+        event_type: str,
+        delivery_id: str,
+    ) -> tuple[Optional[dict], str]:
+        """Normalize one fixed GitHub terminal gate without trusting its scope."""
+
+        if event_type != "workflow_run":
+            return None, "event"
+        if payload.get("action") != "completed":
+            return None, "action"
+        workflow_run = payload.get("workflow_run")
+        repository = payload.get("repository")
+        if not isinstance(workflow_run, dict) or not isinstance(repository, dict):
+            return None, "payload"
+        if workflow_run.get("status") != "completed":
+            return None, "status"
+
+        external_gate = route_config.get("external_gate") or {}
+        repo_name = repository.get("full_name")
+        workflow_name = workflow_run.get("name")
+        head_sha = str(workflow_run.get("head_sha") or "").lower()
+        if repo_name != external_gate.get("repository"):
+            return None, "repository"
+        if workflow_name != external_gate.get("workflow"):
+            return None, "workflow"
+        if head_sha != str(external_gate.get("expected_head_sha") or "").lower():
+            return None, "head_sha"
+        if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+            return None, "head_sha"
+
+        run_id = workflow_run.get("id")
+        run_attempt = workflow_run.get("run_attempt")
+        if (
+            isinstance(run_id, bool)
+            or not isinstance(run_id, int)
+            or run_id <= 0
+            or isinstance(run_attempt, bool)
+            or not isinstance(run_attempt, int)
+            or run_attempt <= 0
+        ):
+            return None, "run_identity"
+        conclusion = workflow_run.get("conclusion")
+        allowed_conclusions = {
+            "success", "failure", "cancelled", "timed_out", "action_required",
+            "neutral", "skipped", "stale", "startup_failure",
+        }
+        if conclusion not in allowed_conclusions:
+            return None, "conclusion"
+        html_url = workflow_run.get("html_url")
+        if not isinstance(html_url, str) or not html_url.startswith("https://github.com/"):
+            return None, "html_url"
+
+        return {
+            "kind": "external_gate_terminal",
+            "provider": "github",
+            "route": route_name,
+            "delivery_id": delivery_id,
+            "board": external_gate["board"],
+            "task_id": external_gate["task_id"],
+            "actor_profile": route_config.get("profile", "default"),
+            "repository": external_gate["repository"],
+            "workflow": external_gate["workflow"],
+            "run_id": run_id,
+            "run_attempt": run_attempt,
+            "status": "completed",
+            "conclusion": conclusion,
+            "head_sha": head_sha,
+            "expected_head_sha": str(external_gate["expected_head_sha"]).lower(),
+            "html_url": html_url,
+        }, ""
+
+    @staticmethod
+    def _external_gate_request_id(event: dict) -> str:
+        identity = {
+            key: event[key]
+            for key in (
+                "provider", "route", "delivery_id", "repository", "run_id", "run_attempt"
+            )
+        }
+        encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+        return "external-gate:" + hashlib.sha256(encoded).hexdigest()
+
+    def _ingest_external_gate_event(self, *, event: dict, request_id: str) -> dict:
+        """Gateway seam; the implementation durably commits through Writer."""
+
+        from gateway.kanban_external_gate import ingest_external_gate_event
+
+        return ingest_external_gate_event(event=event, request_id=request_id)
+
     async def _handle_webhook(self, request: "web.Request") -> "web.Response":
         """POST /webhooks/{route_name} — receive and process a webhook event."""
         # Hot-reload dynamic subscriptions on each request (mtime-gated, cheap)
@@ -621,6 +783,14 @@ class WebhookAdapter(BasePlatformAdapter):
         if route_config.get("enabled", True) is False:
             return web.json_response(
                 {"error": f"Route disabled: {route_name}"}, status=403
+            )
+
+        sink_error = self._external_gate_route_error(route_config)
+        if sink_error:
+            logger.error("[webhook] Route %s sink configuration is invalid", route_name)
+            return web.json_response(
+                {"status": "error", "error": "Webhook sink is misconfigured"},
+                status=503,
             )
 
         # ── Auth-before-body ─────────────────────────────────────
@@ -664,7 +834,22 @@ class WebhookAdapter(BasePlatformAdapter):
                 {"error": "Webhook route is missing an HMAC secret"},
                 status=403,
             )
-        if secret != _INSECURE_NO_AUTH:
+        is_external_gate = route_config.get("sink") == "kanban_external_gate"
+        if is_external_gate:
+            if (
+                not isinstance(secret, str)
+                or secret == _INSECURE_NO_AUTH
+                or not self._validate_github_signature(request, raw_body, secret)
+            ):
+                logger.warning(
+                    "[webhook] External gate route %s requires a valid "
+                    "GitHub SHA-256 HMAC",
+                    route_name,
+                )
+                return web.json_response(
+                    {"error": "Invalid signature"}, status=401
+                )
+        elif secret != _INSECURE_NO_AUTH:
             if not self._validate_signature(request, raw_body, secret):
                 logger.warning(
                     "[webhook] Invalid signature for route %s", route_name
@@ -695,6 +880,10 @@ class WebhookAdapter(BasePlatformAdapter):
                 return web.json_response(
                     {"error": "Cannot parse body"}, status=400
                 )
+        if not isinstance(payload, dict):
+            return web.json_response(
+                {"error": "Webhook payload must be a JSON object"}, status=400
+            )
 
         # Check event type filter
         event_type = (
@@ -730,6 +919,95 @@ class WebhookAdapter(BasePlatformAdapter):
                     "reason": "filter",
                     "route": route_name,
                 }
+            )
+
+        # Build the provider delivery identity before either sink or agent mode.
+        delivery_id = request.headers.get(
+            "X-GitHub-Delivery",
+            request.headers.get(
+                "svix-id",
+                request.headers.get("X-Request-ID", str(int(time.time() * 1000))),
+            ),
+        )
+
+        if route_config.get("sink") == "kanban_external_gate":
+            github_delivery = request.headers.get("X-GitHub-Delivery")
+            if (
+                not isinstance(github_delivery, str)
+                or not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", github_delivery)
+            ):
+                return web.json_response(
+                    {"error": "Missing or invalid delivery identity"},
+                    status=400,
+                )
+            delivery_id = github_delivery
+            event, ignored_reason = self._normalize_external_gate_event(
+                route_name=route_name,
+                route_config=route_config,
+                payload=payload,
+                event_type=event_type,
+                delivery_id=delivery_id,
+            )
+            if event is None:
+                logger.info(
+                    "[webhook] ignored external gate route=%s reason=%s delivery=%s",
+                    route_name,
+                    ignored_reason,
+                    delivery_id,
+                )
+                return web.json_response(
+                    {
+                        "status": "ignored",
+                        "reason": ignored_reason,
+                        "route": route_name,
+                    },
+                    status=200,
+                )
+
+            request_id = self._external_gate_request_id(event)
+            try:
+                result = await asyncio.to_thread(
+                    self._ingest_external_gate_event,
+                    event=event,
+                    request_id=request_id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[webhook] external gate Writer commit failed route=%s delivery=%s error_type=%s",
+                    route_name,
+                    delivery_id,
+                    type(exc).__name__,
+                )
+                # Do not record idempotency before durable success. GitHub may
+                # safely retry this exact delivery after a 503.
+                return web.json_response(
+                    {
+                        "status": "error",
+                        "error": "Durable sink unavailable",
+                        "delivery_id": delivery_id,
+                    },
+                    status=503,
+                )
+            if not isinstance(result, dict):
+                return web.json_response(
+                    {
+                        "status": "error",
+                        "error": "Durable sink unavailable",
+                        "delivery_id": delivery_id,
+                    },
+                    status=503,
+                )
+            self._record_delivery_id(
+                delivery_id, time.time(), route_name=route_name
+            )
+            return web.json_response(
+                {
+                    "status": "committed",
+                    "route": route_name,
+                    "delivery_id": delivery_id,
+                    "replayed": bool(result.get("replayed", False)),
+                },
+                status=200,
             )
 
         if route_config.get("script"):
@@ -790,19 +1068,15 @@ class WebhookAdapter(BasePlatformAdapter):
             except Exception as e:
                 logger.warning("[webhook] Skill loading failed: %s", e)
 
-        # Build a unique delivery ID
-        delivery_id = request.headers.get(
-            "X-GitHub-Delivery",
-            request.headers.get(
-                "svix-id",
-                request.headers.get("X-Request-ID", str(int(time.time() * 1000))),
-            ),
-        )
+        # ``delivery_id`` was established before sink dispatch so both the
+        # durable and legacy agent paths share the same provider identity.
 
         # ── Idempotency ─────────────────────────────────────────
         # Skip duplicate deliveries (webhook retries).
         now = time.time()
-        if not self._record_delivery_id(delivery_id, now):
+        if not self._record_delivery_id(
+            delivery_id, now, route_name=route_name
+        ):
             logger.info(
                 "[webhook] Skipping duplicate delivery %s", delivery_id
             )
@@ -1024,6 +1298,19 @@ class WebhookAdapter(BasePlatformAdapter):
     # ------------------------------------------------------------------
     # Signature validation
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_github_signature(
+        request, body: bytes, secret: str
+    ) -> bool:
+        """Validate only GitHub's SHA-256 HMAC, ignoring other auth schemes."""
+        signature = request.headers.get("X-Hub-Signature-256", "")
+        if not signature:
+            return False
+        expected = "sha256=" + hmac.new(
+            secret.encode(), body, hashlib.sha256
+        ).hexdigest()
+        return _hmac_str_equal(signature, expected)
 
     def _validate_signature(
         self, request: "web.Request", body: bytes, secret: str

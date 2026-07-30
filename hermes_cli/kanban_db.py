@@ -5481,6 +5481,190 @@ def _append_event(
     )
 
 
+_EXTERNAL_GATE_FIELDS = {
+    "kind",
+    "provider",
+    "route",
+    "delivery_id",
+    "repository",
+    "workflow",
+    "run_id",
+    "run_attempt",
+    "status",
+    "conclusion",
+    "head_sha",
+    "expected_head_sha",
+    "html_url",
+}
+_EXTERNAL_GATE_CONCLUSIONS = {
+    "success",
+    "failure",
+    "cancelled",
+    "timed_out",
+    "action_required",
+    "neutral",
+    "skipped",
+    "stale",
+    "startup_failure",
+}
+
+
+def append_external_gate_event(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    gate: dict,
+) -> dict:
+    """Append one validated GitHub terminal gate to an active source task.
+
+    Scope is intentionally narrow for the v4 MVP. The board is authenticated by
+    the Writer envelope and is therefore absent from ``gate``; callers cannot
+    redirect the event by adding payload fields.
+    """
+
+    if type(task_id) is not str or not re.fullmatch(r"t_[0-9a-f]{8}", task_id):
+        raise ValueError("task_id must be a canonical task id")
+    if type(gate) is not dict or set(gate) != _EXTERNAL_GATE_FIELDS:
+        raise ValueError("external gate fields are missing or unsupported")
+    if gate["kind"] != "external_gate_terminal" or gate["provider"] != "github":
+        raise ValueError("external gate kind or provider is unsupported")
+    route = gate["route"]
+    delivery_id = gate["delivery_id"]
+    repository = gate["repository"]
+    workflow = gate["workflow"]
+    if type(route) is not str or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", route):
+        raise ValueError("external gate route is invalid")
+    if type(delivery_id) is not str or not re.fullmatch(
+        r"[A-Za-z0-9._:-]{1,256}", delivery_id
+    ):
+        raise ValueError("external gate delivery_id is invalid")
+    if type(repository) is not str or not re.fullmatch(
+        r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", repository
+    ):
+        raise ValueError("external gate repository is invalid")
+    if (
+        type(workflow) is not str
+        or not workflow.strip()
+        or len(workflow) > 200
+        or any(ord(char) < 32 for char in workflow)
+    ):
+        raise ValueError("external gate workflow is invalid")
+    run_id = gate["run_id"]
+    run_attempt = gate["run_attempt"]
+    if (
+        type(run_id) is not int
+        or run_id <= 0
+        or type(run_attempt) is not int
+        or run_attempt <= 0
+    ):
+        raise ValueError("external gate run identity is invalid")
+    if gate["status"] != "completed" or gate["conclusion"] not in _EXTERNAL_GATE_CONCLUSIONS:
+        raise ValueError("external gate terminal result is invalid")
+    head_sha = gate["head_sha"]
+    expected_sha = gate["expected_head_sha"]
+    if (
+        type(head_sha) is not str
+        or type(expected_sha) is not str
+        or head_sha != expected_sha
+        or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
+    ):
+        raise ValueError("external gate exact head SHA is invalid")
+    expected_url = f"https://github.com/{repository}/actions/runs/{run_id}"
+    if gate["html_url"] != expected_url:
+        raise ValueError("external gate html_url does not match run identity")
+
+    now = int(time.time())
+    with write_txn(conn):
+        task = get_task(conn, task_id)
+        if task is None:
+            raise ValueError("external gate source task does not exist")
+        if task.status not in {"running", "blocked", "review"}:
+            raise ValueError(
+                f"external gate source task status is not active: {task.status}"
+            )
+
+        prior_attempts: list[int] = []
+        for row in conn.execute(
+            "SELECT id, payload FROM task_events "
+            "WHERE task_id=? AND kind='external_gate_terminal' ORDER BY id",
+            (task_id,),
+        ):
+            try:
+                prior = json.loads(row["payload"] or "{}")
+            except (TypeError, ValueError):
+                raise ValueError("existing external gate evidence is malformed")
+            if not isinstance(prior, dict):
+                raise ValueError("existing external gate evidence is malformed")
+            same_run = (
+                prior.get("provider") == gate["provider"]
+                and prior.get("repository") == repository
+                and prior.get("workflow") == workflow
+                and prior.get("run_id") == run_id
+            )
+            if not same_run:
+                continue
+            prior_attempt = prior.get("run_attempt")
+            if type(prior_attempt) is int and prior_attempt > 0:
+                prior_attempts.append(prior_attempt)
+            if prior_attempt != run_attempt:
+                continue
+            prior_evidence = {
+                key: prior.get(key)
+                for key in _EXTERNAL_GATE_FIELDS
+                if key != "delivery_id"
+            }
+            incoming_evidence = {
+                key: gate[key]
+                for key in _EXTERNAL_GATE_FIELDS
+                if key != "delivery_id"
+            }
+            if prior_evidence != incoming_evidence:
+                raise ValueError(
+                    "conflicting external gate evidence reused a run attempt identity"
+                )
+            return {
+                "event_id": int(row["id"]),
+                "task_id": task_id,
+                "kind": "external_gate_terminal",
+            }
+
+        max_prior_attempt = max(prior_attempts, default=0)
+        if run_attempt < max_prior_attempt:
+            shadow_decision = "HOLD"
+            decision_reason = "old_run_attempt"
+        elif gate["conclusion"] == "success":
+            # v4 MVP does not ingest or verify workflow artifacts. An exact-head
+            # success is useful evidence, but it cannot authorize progression.
+            shadow_decision = "HOLD"
+            decision_reason = "artifact_unverified"
+        else:
+            shadow_decision = "HOLD"
+            decision_reason = f"workflow_{gate['conclusion']}"
+        stored_gate = dict(gate)
+        stored_gate["artifact_verified"] = False
+        stored_gate["signature_scheme"] = "github_sha256"
+        stored_gate["received_at"] = now
+        stored_gate["shadow_decision"] = shadow_decision
+        stored_gate["decision_reason"] = decision_reason
+        payload_json = json.dumps(
+            stored_gate,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        cursor = conn.execute(
+            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+            "VALUES (?, NULL, 'external_gate_terminal', ?, ?)",
+            (task_id, payload_json, now),
+        )
+        event_id = int(cursor.lastrowid or 0)
+    return {
+        "event_id": event_id,
+        "task_id": task_id,
+        "kind": "external_gate_terminal",
+    }
+
+
 def _end_run(
     conn: sqlite3.Connection,
     task_id: str,

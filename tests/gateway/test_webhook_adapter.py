@@ -1072,7 +1072,8 @@ class TestIdempotency:
             assert resp1.status == 202
 
             # Backdate the cache entry so it appears expired
-            adapter._seen_deliveries["delivery-456"] = time.time() - 3700
+            cache_key = adapter._delivery_cache_key("idem", "delivery-456")
+            adapter._seen_deliveries[cache_key] = time.time() - 3700
 
             resp2 = await cli.post("/webhooks/idem", json={"x": 1}, headers=headers)
             assert resp2.status == 202  # re-accepted
@@ -1170,18 +1171,21 @@ class TestRateLimiting:
         """Expired delivery IDs can reprocess even when stale siblings remain."""
         adapter = _make_adapter(rate_limit=1)
         adapter._idempotency_ttl = 60
+        target_key = adapter._delivery_cache_key("", "expired-target")
+        sibling_key = adapter._delivery_cache_key("", "expired-sibling")
+        fresh_key = adapter._delivery_cache_key("", "fresh-sibling")
         adapter._seen_deliveries = {
-            "expired-target": 100.0,
-            "expired-sibling": 101.0,
-            "fresh-sibling": 155.0,
+            target_key: 100.0,
+            sibling_key: 101.0,
+            fresh_key: 155.0,
         }
 
         now = 200.0
         assert adapter._record_delivery_id("expired-target", now) is True
 
-        assert adapter._seen_deliveries["expired-target"] == now
-        assert "expired-sibling" in adapter._seen_deliveries
-        assert "fresh-sibling" in adapter._seen_deliveries
+        assert adapter._seen_deliveries[target_key] == now
+        assert sibling_key in adapter._seen_deliveries
+        assert fresh_key in adapter._seen_deliveries
 
 
 # ===================================================================

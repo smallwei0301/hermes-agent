@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_diagnostics as kd
 from hermes_cli import kanban_supervisor as sup
@@ -132,6 +134,142 @@ def test_init_db_installs_supervisor_delivery_schema(tmp_path: Path) -> None:
         ("table", "task_event_actions"),
         ("index", "idx_task_event_actions_claim"),
     }
+
+
+def test_external_gate_uses_existing_supervisor_with_shadow_only_review_card(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "kanban.db"
+    kb.init_db(db)
+    sha = "a" * 40
+    gate = {
+        "kind": "external_gate_terminal",
+        "provider": "github",
+        "route": "tp-ci",
+        "delivery_id": "delivery-1",
+        "repository": "owner/repo",
+        "workflow": "CI",
+        "run_id": 123,
+        "run_attempt": 1,
+        "status": "completed",
+        "conclusion": "success",
+        "head_sha": sha,
+        "expected_head_sha": sha,
+        "html_url": "https://github.com/owner/repo/actions/runs/123",
+    }
+    with kb.connect_closing(db) as conn:
+        source_id = kb.create_task(
+            conn,
+            title="external gate source",
+            assignee="default",
+            initial_status="blocked",
+        )
+        committed = kb.append_external_gate_event(
+            conn,
+            task_id=source_id,
+            gate=gate,
+        )
+        action = sup.run_exception_supervisor_once(
+            conn,
+            consumer_id="ava",
+            lease_owner="ava:gate",
+            handler=sup.make_exception_review_card_handler(
+                conn,
+                assignee="ava",
+                skills=["kanban-worker"],
+            ),
+            now=100,
+        )
+        assert action is not None and action.event_id == committed["event_id"]
+        assert action.state == "leased" and action.action_task_id
+        review = kb.get_task(conn, action.action_task_id)
+        diagnostics = kd.compute_supervisor_diagnostics(
+            conn,
+            consumer_id="ava",
+            now=101,
+        )
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status='running' WHERE id=?",
+                (action.action_task_id,),
+            )
+        assert sup.mark_supervision_started(
+            conn,
+            action_task_id=action.action_task_id,
+            now=102,
+        )
+        unrelated_id = kb.create_task(
+            conn,
+            title="unrelated task",
+            assignee="ava",
+            created_by="ava",
+        )
+        kb.add_comment(conn, unrelated_id, "ava", "not the source decision")
+        unrelated_event = conn.execute(
+            "SELECT id FROM task_events WHERE task_id=? AND kind='commented' "
+            "ORDER BY id DESC LIMIT 1",
+            (unrelated_id,),
+        ).fetchone()
+        assert unrelated_event is not None
+        with pytest.raises(RuntimeError, match="source task"):
+            sup.ack_supervision_action(
+                conn,
+                consumer_id="ava",
+                event_id=committed["event_id"],
+                action_task_id=action.action_task_id,
+                outcome="acted",
+                action_event_id=int(unrelated_event["id"]),
+                summary="unrelated comment must not sign off the gate",
+                expected_runtime_profile="ava",
+                now=103,
+            )
+        still_leased = conn.execute(
+            "SELECT state FROM task_event_actions WHERE consumer_id='ava' AND event_id=?",
+            (committed["event_id"],),
+        ).fetchone()
+        assert still_leased is not None and still_leased["state"] == "leased"
+
+        kb.add_comment(conn, source_id, "ava", "SHADOW HOLD: artifact unverified")
+        source_action_event = conn.execute(
+            "SELECT id FROM task_events WHERE task_id=? AND kind='commented' "
+            "ORDER BY id DESC LIMIT 1",
+            (source_id,),
+        ).fetchone()
+        assert source_action_event is not None
+        receipt_args = {
+            "consumer_id": "ava",
+            "event_id": committed["event_id"],
+            "action_task_id": action.action_task_id,
+            "outcome": "acted",
+            "action_event_id": int(source_action_event["id"]),
+            "summary": "artifact remains unverified; source stays blocked",
+            "expected_runtime_profile": "ava",
+        }
+        acked = sup.ack_supervision_action(conn, **receipt_args, now=104)
+        replayed = sup.ack_supervision_action(conn, **receipt_args, now=105)
+        unauthorized_replay = dict(receipt_args)
+        unauthorized_replay["expected_runtime_profile"] = "mallory"
+        with pytest.raises(RuntimeError, match="not authorized"):
+            sup.ack_supervision_action(conn, **unauthorized_replay, now=106)
+        receipt_count = conn.execute(
+            "SELECT COUNT(*) AS n FROM task_events WHERE task_id=? "
+            "AND kind='supervision_ack'",
+            (source_id,),
+        ).fetchone()
+
+    assert review is not None
+    assert review.title == f"[External Gate] external_gate_terminal: {source_id}"
+    assert "SHADOW" in (review.body or "")
+    assert "must not unblock" in (review.body or "")
+    assert "artifact_verified=false" in (review.body or "")
+    assert "record HOLD" in (review.body or "")
+    assert "successor, rerun, merge, or deploy" in (review.body or "")
+    assert acked.state == "acked" and replayed.state == "acked"
+    assert receipt_count is not None and int(receipt_count["n"]) == 1
+    assert [item.kind for item in diagnostics[source_id]] == ["supervisor_leased"]
+    assert diagnostics[source_id][0].data["source_event_kind"] == (
+        "external_gate_terminal"
+    )
 
 
 def test_only_permanent_exception_events_materialize_actions(tmp_path: Path) -> None:

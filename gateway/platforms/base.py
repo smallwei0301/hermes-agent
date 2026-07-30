@@ -5269,6 +5269,22 @@ class BasePlatformAdapter(ABC):
 
         # Check if there's already an active handler for this session
         if session_key in self._active_sessions:
+            # Some internal terminal notifications are informational only: the
+            # user already received their direct platform delivery, so queuing
+            # the same synthetic wake behind a live turn would surface stale
+            # text later. Decide here — after topic recovery and stale-lock
+            # healing — beside the authoritative session guard, not in the
+            # notifier where a check-to-delivery race can reopen the queue.
+            if (
+                event.internal
+                and event.metadata.get("_drop_if_session_busy") is True
+            ):
+                logger.info(
+                    "[%s] Dropping disposable internal wake for busy session %s",
+                    self.name,
+                    session_key,
+                )
+                return
             # Certain commands must bypass the active-session guard and be
             # dispatched directly to the gateway runner.  Without this, they
             # are queued as pending messages and either:

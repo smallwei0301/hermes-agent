@@ -112,6 +112,7 @@ class WriterHandoffError(WriterError):
 # the independent AST/call-graph gate can validate closure rather than trust a
 # private implementation list.
 RPC_MUTATIONS = (
+    "append_external_gate_event",
     "create_task",
     "assign_task",
     "link_tasks",
@@ -256,6 +257,7 @@ DYNAMIC_SQL_FUNCTIONS = (
 # activated query-only connection) until their side effects are split from
 # narrow writer-owned mutations in a later task.
 SAFE_CANONICAL_RPC_MUTATIONS = (
+    "append_external_gate_event",
     "_assign_default_assignee",
     "_block_task_mutation",
     "_complete_task_mutation",

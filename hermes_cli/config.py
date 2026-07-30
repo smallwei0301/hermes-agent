@@ -3115,6 +3115,11 @@ DEFAULT_CONFIG = {
             "route": "",
         },
         "exception_supervisor_interval_seconds": 5,
+        # An agent review needs minutes, not the 60s library default. A lease
+        # shorter than the real review duration causes repeated "lease expired"
+        # reclaims and a false dead_letter after the attempt budget is spent.
+        "exception_supervisor_lease_seconds": 1800,
+        "exception_supervisor_max_attempts": 3,
         "exception_supervisor_skills": [
             "kanban-orchestrator",
             "verification-before-completion",

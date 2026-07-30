@@ -453,3 +453,143 @@ def test_tick_skips_out_of_scope_boards_and_propagates_scope(tmp_path: Path) -> 
     )
     assert connected == ["tour-platform"]
     assert claimed == [scope]
+
+
+def test_tick_forwards_lease_and_attempt_budget(tmp_path: Path) -> None:
+    """A long agent review needs a lease longer than the 60s library default.
+
+    Regression: a live scoped rollout dead-lettered because each review
+    attempt was leased for only 60s while the reviewing model needed minutes.
+    The watcher must forward the operator-configured lease/attempt budget.
+    """
+    from hermes_cli import kanban_supervisor as supervisor
+
+    scope = supervisor.ExceptionSupervisorScope(
+        board="tour-platform",
+        event_kind="external_gate_terminal",
+        task_id="t_4882d45e",
+        min_event_id=4094,
+        route="tp-v4-external-gate-canary",
+    )
+    seen: list[dict] = []
+
+    class FakeConnection:
+        def close(self) -> None:
+            pass
+
+    class FakeKB:
+        DEFAULT_BOARD = "default"
+
+        @staticmethod
+        def list_boards(*, include_archived: bool):
+            return [
+                {
+                    "slug": "tour-platform",
+                    "db_path": str(tmp_path / "tour-platform.db"),
+                }
+            ]
+
+        @staticmethod
+        def connect(*, board: str):
+            return FakeConnection()
+
+    class FakeSupervisor:
+        @staticmethod
+        def make_exception_review_card_handler(conn, *, assignee: str, skills):
+            return object()
+
+        @staticmethod
+        def run_exception_supervisor_once(conn, **kwargs):
+            seen.append(kwargs)
+            return object()
+
+        @staticmethod
+        def materialize_exception_actions(conn, **kwargs):
+            seen.append(kwargs)
+            return 1
+
+    _run_exception_supervisor_tick(
+        FakeKB,
+        FakeSupervisor,
+        assignee="rita",
+        consumer_id="ava:v4-scoped",
+        lease_owner="gateway:ava:123",
+        skills=[],
+        mode="action",
+        scope=scope,
+        lease_seconds=900,
+        max_attempts=5,
+    )
+    _run_exception_supervisor_tick(
+        FakeKB,
+        FakeSupervisor,
+        assignee="rita",
+        consumer_id="ava:v4-scoped",
+        lease_owner="gateway:ava:123",
+        skills=[],
+        mode="shadow",
+        scope=scope,
+        lease_seconds=900,
+        max_attempts=5,
+    )
+
+    assert seen[0]["lease_seconds"] == 900
+    assert seen[0]["max_attempts"] == 5
+    # Materialization only sizes the durable attempt budget, never a lease.
+    assert seen[1]["max_attempts"] == 5
+    assert "lease_seconds" not in seen[1]
+
+
+def test_live_watcher_propagates_lease_and_attempt_config(monkeypatch) -> None:
+    from gateway import kanban_watchers as watcher_module
+    from hermes_cli import config as config_module
+
+    monkeypatch.setattr(
+        config_module,
+        "load_config",
+        lambda: {
+            "kanban": {
+                "dispatch_in_gateway": True,
+                "exception_supervisor_enabled": True,
+                "exception_supervisor_mode": "action",
+                "exception_supervisor_assignee": "rita",
+                "exception_supervisor_interval_seconds": 1,
+                "exception_supervisor_lease_seconds": 1200,
+                "exception_supervisor_max_attempts": 4,
+                "exception_supervisor_scope": {
+                    "board": "tour-platform",
+                    "event_kind": "external_gate_terminal",
+                    "task_id": "t_4882d45e",
+                    "min_event_id": 4094,
+                    "route": "tp-v4-external-gate-canary",
+                },
+            }
+        },
+    )
+    seen: list[dict] = []
+    dummy = SimpleNamespace(_running=True, _active_profile_name=lambda: "ava")
+
+    def fake_tick(*args, **kwargs) -> int:
+        seen.append(kwargs)
+        dummy._running = False
+        return 0
+
+    monkeypatch.setattr(watcher_module, "_run_exception_supervisor_tick", fake_tick)
+    asyncio.run(
+        GatewayKanbanWatchersMixin._kanban_exception_supervisor_watcher(
+            dummy, interval=1
+        )
+    )
+
+    assert len(seen) == 1
+    assert seen[0]["lease_seconds"] == 1200
+    assert seen[0]["max_attempts"] == 4
+
+
+def test_lease_and_attempt_config_keys_have_safe_defaults() -> None:
+    """Defaults must give an agent review room to finish, not 60 seconds."""
+    from hermes_cli.config import DEFAULT_CONFIG
+
+    kanban_defaults = DEFAULT_CONFIG["kanban"]
+    assert kanban_defaults["exception_supervisor_lease_seconds"] >= 600
+    assert kanban_defaults["exception_supervisor_max_attempts"] >= 3

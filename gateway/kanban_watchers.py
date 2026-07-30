@@ -196,11 +196,18 @@ def _run_exception_supervisor_tick(
     skills: list[str],
     mode: str = "action",
     scope=None,
+    lease_seconds: int | None = None,
+    max_attempts: int | None = None,
 ) -> int:
     """Process durable exception state for at most one action per board.
 
     ``shadow`` only materializes delivery state; it never claims, creates a card,
     or ACKs. ``action`` performs the normal handler/claim path.
+
+    ``lease_seconds`` / ``max_attempts`` let the operator size the durable
+    review budget. The library defaults (60s lease) are far shorter than a real
+    agent review, which otherwise expires the lease repeatedly and burns the
+    attempt budget into a false ``dead_letter``.
     """
     if mode not in {"shadow", "action"}:
         raise ValueError(f"unsupported exception supervisor mode: {mode}")
@@ -230,9 +237,11 @@ def _run_exception_supervisor_tick(
             conn = kb_module.connect(board=slug)
             try:
                 if mode == "shadow":
-                    kwargs = {"consumer_id": consumer_id}
+                    kwargs: dict[str, object] = {"consumer_id": consumer_id}
                     if scope is not None:
                         kwargs["scope"] = scope
+                    if max_attempts is not None:
+                        kwargs["max_attempts"] = int(max_attempts)
                     processed += int(
                         supervisor_module.materialize_exception_actions(conn, **kwargs)
                     )
@@ -249,6 +258,10 @@ def _run_exception_supervisor_tick(
                 }
                 if scope is not None:
                     kwargs["scope"] = scope
+                if lease_seconds is not None:
+                    kwargs["lease_seconds"] = int(lease_seconds)
+                if max_attempts is not None:
+                    kwargs["max_attempts"] = int(max_attempts)
                 action = supervisor_module.run_exception_supervisor_once(conn, **kwargs)
                 if action is not None:
                     processed += 1
@@ -1195,6 +1208,18 @@ class GatewayKanbanWatchersMixin:
         except (TypeError, ValueError):
             configured_interval = interval
         interval = max(1.0, configured_interval)
+        try:
+            lease_seconds = int(
+                kanban_cfg.get("exception_supervisor_lease_seconds", 1800)
+            )
+        except (TypeError, ValueError):
+            lease_seconds = 1800
+        lease_seconds = max(60, lease_seconds)
+        try:
+            max_attempts = int(kanban_cfg.get("exception_supervisor_max_attempts", 3))
+        except (TypeError, ValueError):
+            max_attempts = 3
+        max_attempts = max(1, max_attempts)
         lease_owner = f"gateway:{active_profile}:{os.getpid()}"
 
         try:
@@ -1225,6 +1250,8 @@ class GatewayKanbanWatchersMixin:
                     skills=skills,
                     mode=mode,
                     scope=scope,
+                    lease_seconds=lease_seconds,
+                    max_attempts=max_attempts,
                 )
                 if processed:
                     logger.info(

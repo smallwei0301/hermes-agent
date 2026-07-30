@@ -849,6 +849,8 @@ class TestValidateConfigKey:
         "kanban.exception_supervisor_scope.task_id",
         "kanban.exception_supervisor_scope.min_event_id",
         "kanban.exception_supervisor_scope.route",
+        "kanban.exception_supervisor_lease_seconds",
+        "kanban.exception_supervisor_max_attempts",
     ])
     def test_known_keys_pass(self, key):
         from hermes_cli.config import _validate_config_key

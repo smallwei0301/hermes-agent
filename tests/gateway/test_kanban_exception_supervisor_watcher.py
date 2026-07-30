@@ -48,6 +48,13 @@ def test_exception_supervisor_is_disabled_by_default(monkeypatch) -> None:
     assert defaults["exception_supervisor_enabled"] is False
     assert defaults["exception_supervisor_mode"] == "shadow"
     assert defaults["exception_supervisor_assignee"] == ""
+    assert defaults["exception_supervisor_scope"] == {
+        "board": "",
+        "event_kind": "",
+        "task_id": "",
+        "min_event_id": 0,
+        "route": "",
+    }
 
     monkeypatch.setattr(
         config_module,
@@ -82,6 +89,13 @@ def test_enabled_shadow_mode_runs_without_assignee_and_propagates_mode(
                 "exception_supervisor_mode": "shadow",
                 "exception_supervisor_assignee": "",
                 "exception_supervisor_interval_seconds": 1,
+                "exception_supervisor_scope": {
+                    "board": "tour-platform",
+                    "event_kind": "external_gate_terminal",
+                    "task_id": "t_4882d45e",
+                    "min_event_id": 4094,
+                    "route": "tp-v4-external-gate-canary",
+                },
             }
         },
     )
@@ -293,3 +307,149 @@ def test_real_shadow_ticks_only_materialize_once_without_action_effects(
             "SELECT COUNT(*) AS n FROM task_events WHERE kind = 'supervision_ack'"
         ).fetchone()
         assert receipts is not None and int(receipts["n"]) == 0
+
+
+def test_live_watcher_refuses_enabled_mode_without_exact_scope(monkeypatch) -> None:
+    from gateway import kanban_watchers as watcher_module
+    from hermes_cli import config as config_module
+
+    monkeypatch.setattr(
+        config_module,
+        "load_config",
+        lambda: {
+            "kanban": {
+                "dispatch_in_gateway": True,
+                "exception_supervisor_enabled": True,
+                "exception_supervisor_mode": "action",
+                "exception_supervisor_assignee": "rita",
+            }
+        },
+    )
+    monkeypatch.setattr(
+        watcher_module,
+        "_run_exception_supervisor_tick",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("unscoped live supervisor must not run")
+        ),
+    )
+    dummy = SimpleNamespace(_running=True, _active_profile_name=lambda: "ava")
+
+    asyncio.run(
+        GatewayKanbanWatchersMixin._kanban_exception_supervisor_watcher(
+            dummy, interval=1
+        )
+    )
+
+    assert dummy._running is True
+
+
+def test_live_watcher_propagates_exact_scope(monkeypatch) -> None:
+    from gateway import kanban_watchers as watcher_module
+    from hermes_cli import config as config_module
+
+    monkeypatch.setattr(
+        config_module,
+        "load_config",
+        lambda: {
+            "kanban": {
+                "dispatch_in_gateway": True,
+                "exception_supervisor_enabled": True,
+                "exception_supervisor_mode": "action",
+                "exception_supervisor_assignee": "rita",
+                "exception_supervisor_interval_seconds": 1,
+                "exception_supervisor_scope": {
+                    "board": "tour-platform",
+                    "event_kind": "external_gate_terminal",
+                    "task_id": "t_4882d45e",
+                    "min_event_id": 4094,
+                    "route": "tp-v4-external-gate-canary",
+                },
+            }
+        },
+    )
+    seen = []
+    dummy = SimpleNamespace(_running=True, _active_profile_name=lambda: "ava")
+
+    def fake_tick(*args, **kwargs) -> int:
+        seen.append(kwargs.get("scope"))
+        dummy._running = False
+        return 0
+
+    monkeypatch.setattr(watcher_module, "_run_exception_supervisor_tick", fake_tick)
+    asyncio.run(
+        GatewayKanbanWatchersMixin._kanban_exception_supervisor_watcher(
+            dummy, interval=1
+        )
+    )
+
+    assert len(seen) == 1
+    assert seen[0].board == "tour-platform"
+    assert seen[0].event_kind == "external_gate_terminal"
+    assert seen[0].task_id == "t_4882d45e"
+    assert seen[0].min_event_id == 4094
+    assert seen[0].route == "tp-v4-external-gate-canary"
+
+
+def test_tick_skips_out_of_scope_boards_and_propagates_scope(tmp_path: Path) -> None:
+    from hermes_cli import kanban_supervisor as supervisor
+
+    scope = supervisor.ExceptionSupervisorScope(
+        board="tour-platform",
+        event_kind="external_gate_terminal",
+        task_id="t_4882d45e",
+        min_event_id=4094,
+        route="tp-v4-external-gate-canary",
+    )
+    connected: list[str] = []
+    claimed: list[object] = []
+
+    class FakeConnection:
+        def close(self) -> None:
+            pass
+
+    class FakeKB:
+        DEFAULT_BOARD = "default"
+
+        @staticmethod
+        def list_boards(*, include_archived: bool):
+            assert include_archived is False
+            return [
+                {"slug": "default", "db_path": str(tmp_path / "default.db")},
+                {
+                    "slug": "tour-platform",
+                    "db_path": str(tmp_path / "tour-platform.db"),
+                },
+            ]
+
+        @staticmethod
+        def connect(*, board: str):
+            connected.append(board)
+            return FakeConnection()
+
+    class FakeSupervisor:
+        @staticmethod
+        def make_exception_review_card_handler(conn, *, assignee: str, skills):
+            return object()
+
+        @staticmethod
+        def run_exception_supervisor_once(
+            conn, *, consumer_id: str, lease_owner: str, handler, scope
+        ):
+            claimed.append(scope)
+            return object()
+
+    assert (
+        _run_exception_supervisor_tick(
+            FakeKB,
+            FakeSupervisor,
+            assignee="rita",
+            consumer_id="ava:v4-scoped",
+            lease_owner="gateway:ava:123",
+            skills=[],
+            mode="action",
+            scope=scope,
+        )
+        == 1
+    )
+    assert connected == ["tour-platform"]
+    assert claimed == [scope]

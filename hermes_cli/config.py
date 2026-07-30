@@ -3104,6 +3104,16 @@ DEFAULT_CONFIG = {
         # disables action mode rather than falling back to the current profile.
         "exception_supervisor_assignee": "",
         "exception_supervisor_consumer_id": "",
+        # Every enabled live watcher requires an exact fail-closed scope. Empty
+        # defaults keep the feature disabled even if the boolean is toggled by
+        # itself; operators must explicitly pin all five fields.
+        "exception_supervisor_scope": {
+            "board": "",
+            "event_kind": "",
+            "task_id": "",
+            "min_event_id": 0,
+            "route": "",
+        },
         "exception_supervisor_interval_seconds": 5,
         "exception_supervisor_skills": [
             "kanban-orchestrator",

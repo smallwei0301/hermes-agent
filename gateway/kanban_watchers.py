@@ -195,6 +195,7 @@ def _run_exception_supervisor_tick(
     lease_owner: str,
     skills: list[str],
     mode: str = "action",
+    scope=None,
 ) -> int:
     """Process durable exception state for at most one action per board.
 
@@ -211,6 +212,8 @@ def _run_exception_supervisor_tick(
     seen_db_paths: set[str] = set()
     for board_meta in boards:
         slug = board_meta.get("slug") or kb_module.DEFAULT_BOARD
+        if scope is not None and slug != scope.board:
+            continue
         db_path = board_meta.get("db_path")
         try:
             resolved = str(
@@ -227,10 +230,11 @@ def _run_exception_supervisor_tick(
             conn = kb_module.connect(board=slug)
             try:
                 if mode == "shadow":
+                    kwargs = {"consumer_id": consumer_id}
+                    if scope is not None:
+                        kwargs["scope"] = scope
                     processed += int(
-                        supervisor_module.materialize_exception_actions(
-                            conn, consumer_id=consumer_id
-                        )
+                        supervisor_module.materialize_exception_actions(conn, **kwargs)
                     )
                     continue
                 handler = supervisor_module.make_exception_review_card_handler(
@@ -238,12 +242,14 @@ def _run_exception_supervisor_tick(
                     assignee=assignee,
                     skills=skills,
                 )
-                action = supervisor_module.run_exception_supervisor_once(
-                    conn,
-                    consumer_id=consumer_id,
-                    lease_owner=lease_owner,
-                    handler=handler,
-                )
+                kwargs = {
+                    "consumer_id": consumer_id,
+                    "lease_owner": lease_owner,
+                    "handler": handler,
+                }
+                if scope is not None:
+                    kwargs["scope"] = scope
+                action = supervisor_module.run_exception_supervisor_once(conn, **kwargs)
                 if action is not None:
                     processed += 1
             finally:
@@ -1197,6 +1203,15 @@ class GatewayKanbanWatchersMixin:
         except Exception as exc:
             logger.warning("kanban exception supervisor: imports unavailable: %s", exc)
             return
+        try:
+            scope = _supervisor.ExceptionSupervisorScope.from_config(
+                kanban_cfg.get("exception_supervisor_scope")
+            )
+        except (TypeError, ValueError) as exc:
+            logger.error(
+                "kanban exception supervisor: invalid exact scope; disabled: %s", exc
+            )
+            return
 
         while bool(getattr(self, "_running", False)):
             try:
@@ -1209,6 +1224,7 @@ class GatewayKanbanWatchersMixin:
                     lease_owner=lease_owner,
                     skills=skills,
                     mode=mode,
+                    scope=scope,
                 )
                 if processed:
                     logger.info(

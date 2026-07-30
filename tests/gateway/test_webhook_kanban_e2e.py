@@ -232,9 +232,17 @@ def test_webhook_writer_supervisor_synthetic_e2e(tmp_path: Path, monkeypatch) ->
             assert stored["signature_scheme"] == "github_sha256"
             assert isinstance(stored["received_at"], int)
             assert stored["head_sha"] == sha
+            consumer_id = "ava:v4-external-gate-canary"
+            scope = supervisor.ExceptionSupervisorScope(
+                board=board,
+                event_kind="external_gate_terminal",
+                task_id=source_id,
+                min_event_id=gate_event_id,
+                route=route_name,
+            )
             action = supervisor.run_exception_supervisor_once(
                 conn,
-                consumer_id="ava",
+                consumer_id=consumer_id,
                 lease_owner="synthetic-e2e",
                 handler=supervisor.make_exception_review_card_handler(
                     conn,
@@ -242,6 +250,7 @@ def test_webhook_writer_supervisor_synthetic_e2e(tmp_path: Path, monkeypatch) ->
                     skills=["kanban-worker"],
                 ),
                 now=100,
+                scope=scope,
             )
             assert action is not None and action.action_task_id
 
@@ -274,7 +283,7 @@ def test_webhook_writer_supervisor_synthetic_e2e(tmp_path: Path, monkeypatch) ->
             action_event_id = int(action_event["id"])
             acked = supervisor.ack_supervision_action(
                 conn,
-                consumer_id="ava",
+                consumer_id=consumer_id,
                 event_id=gate_event_id,
                 action_task_id=action.action_task_id,
                 outcome="acted",
@@ -307,8 +316,8 @@ def test_webhook_writer_supervisor_synthetic_e2e(tmp_path: Path, monkeypatch) ->
             ).fetchone()[0]
             action_rows = conn.execute(
                 "SELECT state, action_task_id FROM task_event_actions "
-                "WHERE consumer_id='ava' AND event_id=?",
-                (gate_event_id,),
+                "WHERE consumer_id=? AND event_id=?",
+                (consumer_id, gate_event_id),
             ).fetchall()
             receipt_rows = conn.execute(
                 "SELECT payload FROM task_events "
@@ -317,7 +326,7 @@ def test_webhook_writer_supervisor_synthetic_e2e(tmp_path: Path, monkeypatch) ->
             ).fetchall()
             diagnostics = supervisor.list_exception_action_snapshots(
                 conn,
-                consumer_id="ava",
+                consumer_id=consumer_id,
                 now=103,
             )
             foreign_events = conn.execute(

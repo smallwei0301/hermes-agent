@@ -37,6 +37,39 @@ def test_client_rpc_timeout_is_bounded_but_longer_than_slow_peer_guard(tmp_path)
     assert client.timeout_seconds == writer.CLIENT_RPC_TIMEOUT_SECONDS == 5.0
 
 
+def test_exception_supervisor_scope_round_trips_strict_writer_codec() -> None:
+    scope = supervisor.ExceptionSupervisorScope(
+        board="tour-platform",
+        event_kind="external_gate_terminal",
+        task_id="t_4882d45e",
+        min_event_id=4094,
+        route="tp-v4-external-gate-canary",
+    )
+
+    decoded = writer.decode_value(writer.encode_value(scope))
+
+    assert type(decoded) is supervisor.ExceptionSupervisorScope
+    assert decoded == scope
+
+
+def test_exception_supervisor_scope_codec_rejects_invalid_fields() -> None:
+    encoded = {
+        "$type": "ExceptionSupervisorScope",
+        "value": writer.encode_value(
+            {
+                "board": "tour-platform",
+                "event_kind": "external_gate_terminal",
+                "task_id": "t_4882d45e",
+                "min_event_id": 4094,
+                "route": "",
+            }
+        ),
+    }
+
+    with pytest.raises(writer.WriterProtocolError, match="malformed IPC dataclass"):
+        writer.decode_value(encoded)
+
+
 def _legacy_direct_insert(db_path: Path, title: str) -> None:
     """Model a pre-single-writer caller that knows only kanban_db's host lock."""
     with kb._cross_process_write_lock_path(db_path):

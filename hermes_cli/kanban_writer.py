@@ -601,6 +601,7 @@ def encode_value(value: Any) -> Any:
         kb.Workflow,
         kb.TerminalIntent,
         supervisor.ExceptionAction,
+        supervisor.ExceptionSupervisorScope,
     )
     if dataclasses.is_dataclass(value) and type(value) in classes:
         return {
@@ -690,6 +691,7 @@ def _decode_value(value: Any, *, depth: int, budget: _DecodeBudget) -> Any:
             kb.Workflow,
             kb.TerminalIntent,
             supervisor.ExceptionAction,
+            supervisor.ExceptionSupervisorScope,
         )
     }
     cls = classes.get(tag)
@@ -699,7 +701,7 @@ def _decode_value(value: Any, *, depth: int, budget: _DecodeBudget) -> Any:
             raise WriterProtocolError("malformed IPC dataclass")
         try:
             return cls(**fields)
-        except TypeError as exc:
+        except (TypeError, ValueError) as exc:
             raise WriterProtocolError("malformed IPC dataclass fields") from exc
     raise WriterProtocolError(f"unsupported IPC value tag: {tag!r}")
 

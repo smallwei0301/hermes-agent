@@ -26,6 +26,58 @@ EXCEPTION_EVENT_KINDS = (
     "external_gate_terminal",
 )
 
+
+@dataclass(frozen=True)
+class ExceptionSupervisorScope:
+    """Fail-closed live-consumer scope for one external-gate event stream."""
+
+    board: str
+    event_kind: str
+    task_id: str
+    min_event_id: int
+    route: str
+
+    def __post_init__(self) -> None:
+        for field_name in ("board", "event_kind", "task_id", "route"):
+            value = getattr(self, field_name)
+            if not isinstance(value, str) or not value or value != value.strip():
+                raise ValueError(f"{field_name} must be a non-empty trimmed string")
+        if self.event_kind not in EXCEPTION_EVENT_KINDS:
+            raise ValueError("event_kind is not a supervised exception event")
+        if isinstance(self.min_event_id, bool) or not isinstance(self.min_event_id, int):
+            raise TypeError("min_event_id must be an integer")
+        if self.min_event_id < 1:
+            raise ValueError("min_event_id must be positive")
+
+    @classmethod
+    def from_config(cls, raw: Any) -> "ExceptionSupervisorScope":
+        if not isinstance(raw, dict):
+            raise ValueError("exception_supervisor_scope must be a mapping")
+        expected = {"board", "event_kind", "task_id", "min_event_id", "route"}
+        actual = set(raw)
+        if actual != expected:
+            missing = sorted(expected - actual)
+            unknown = sorted(actual - expected)
+            raise ValueError(
+                "exception_supervisor_scope requires exact keys "
+                f"(missing={missing}, unknown={unknown})"
+            )
+        return cls(**{key: raw[key] for key in expected})
+
+
+def _scope_event_predicate(
+    scope: Optional[ExceptionSupervisorScope], *, alias: str = "e"
+) -> tuple[str, tuple[Any, ...]]:
+    if scope is None:
+        placeholders = ",".join("?" for _ in EXCEPTION_EVENT_KINDS)
+        return f"{alias}.kind IN ({placeholders})", tuple(EXCEPTION_EVENT_KINDS)
+    return (
+        f"{alias}.kind = ? AND {alias}.task_id = ? AND {alias}.id >= ? "
+        f"AND json_valid({alias}.payload) = 1 "
+        f"AND json_extract({alias}.payload, '$.route') = ?",
+        (scope.event_kind, scope.task_id, scope.min_event_id, scope.route),
+    )
+
 _EXPECTED_ACTION_COLUMN_SHAPE = (
     ("consumer_id", "TEXT", 1, 1),
     ("event_id", "INTEGER", 1, 2),
@@ -476,12 +528,13 @@ def materialize_exception_actions(
     consumer_id: str,
     now: Optional[int] = None,
     max_attempts: int = 3,
+    scope: Optional[ExceptionSupervisorScope] = None,
 ) -> int:
     """Idempotently create delivery state for exception events."""
     ensure_supervisor_schema(conn)
     now = int(time.time()) if now is None else int(now)
     max_attempts = max(1, int(max_attempts))
-    placeholders = ",".join("?" for _ in EXCEPTION_EVENT_KINDS)
+    event_where, event_params = _scope_event_predicate(scope)
     before = conn.total_changes
     with kb.write_txn(conn):
         conn.execute(
@@ -492,7 +545,7 @@ def materialize_exception_actions(
             )
             SELECT ?, e.id, ?, 'pending', 0, ?, 0, ?, ?
               FROM task_events e
-             WHERE e.kind IN ({placeholders})
+             WHERE {event_where}
              ORDER BY e.id
             """,
             (
@@ -501,7 +554,7 @@ def materialize_exception_actions(
                 max_attempts,
                 now,
                 now,
-                *EXCEPTION_EVENT_KINDS,
+                *event_params,
             ),
         )
     return int(conn.total_changes - before)
@@ -514,11 +567,20 @@ def claim_exception_action(
     lease_owner: str,
     now: Optional[int] = None,
     lease_seconds: int = 60,
+    scope: Optional[ExceptionSupervisorScope] = None,
 ) -> Optional[ExceptionAction]:
     """Lease one due action, reclaiming expired leases exactly once."""
     ensure_supervisor_schema(conn)
     now = int(time.time()) if now is None else int(now)
     lease_seconds = max(1, int(lease_seconds))
+    if scope is None:
+        event_params: tuple[Any, ...] = ()
+        scoped_filter = ""
+    else:
+        event_where, event_params = _scope_event_predicate(scope)
+        scoped_filter = (
+            f"AND event_id IN (SELECT e.id FROM task_events e WHERE {event_where})"
+        )
     with kb.write_txn(conn):
         conn.execute(
             "UPDATE task_event_actions SET state = 'dead_letter', "
@@ -526,23 +588,27 @@ def claim_exception_action(
             "last_error = 'lease expired at durable attempt limit', updated_at = ? "
             "WHERE consumer_id = ? AND state = 'leased' "
             "AND lease_expires IS NOT NULL AND lease_expires <= ? "
-            "AND attempts >= max_attempts",
-            (now, consumer_id, now),
+            "AND attempts >= max_attempts "
+            f"{scoped_filter}",
+            (now, consumer_id, now, *event_params),
         )
         conn.execute(
             "UPDATE task_event_actions SET state = 'pending', lease_owner = NULL, "
             "lease_expires = NULL, updated_at = ? "
             "WHERE consumer_id = ? AND state = 'leased' "
             "AND lease_expires IS NOT NULL AND lease_expires <= ? "
-            "AND attempts < max_attempts",
-            (now, consumer_id, now),
+            "AND attempts < max_attempts "
+            f"{scoped_filter}",
+            (now, consumer_id, now, *event_params),
         )
         row = conn.execute(
             "SELECT event_id, action_kind FROM task_event_actions "
             "WHERE consumer_id = ? AND state = 'pending' "
             "AND attempts < max_attempts "
-            "AND next_attempt_at <= ? ORDER BY event_id LIMIT 1",
-            (consumer_id, now),
+            "AND next_attempt_at <= ? "
+            f"{scoped_filter} "
+            "ORDER BY event_id LIMIT 1",
+            (consumer_id, now, *event_params),
         ).fetchone()
         if row is None:
             return None
@@ -995,6 +1061,7 @@ def run_exception_supervisor_once(
     lease_seconds: int = 60,
     retry_base_seconds: int = 5,
     max_attempts: int = 3,
+    scope: Optional[ExceptionSupervisorScope] = None,
 ) -> Optional[ExceptionAction]:
     """Materialize, lease, handle and ACK/NACK one exception event."""
     now = int(time.time()) if now is None else int(now)
@@ -1005,6 +1072,7 @@ def run_exception_supervisor_once(
         consumer_id=consumer_id,
         now=now,
         max_attempts=max_attempts,
+        scope=scope,
     )
     action = claim_exception_action(
         conn,
@@ -1012,6 +1080,7 @@ def run_exception_supervisor_once(
         lease_owner=lease_owner,
         now=now,
         lease_seconds=lease_seconds,
+        scope=scope,
     )
     if action is None:
         return None
@@ -1054,6 +1123,7 @@ __all__ = [
     "ACTION_KIND",
     "EXCEPTION_EVENT_KINDS",
     "ExceptionAction",
+    "ExceptionSupervisorScope",
     "ack_supervision_action",
     "claim_exception_action",
     "ensure_supervisor_schema",

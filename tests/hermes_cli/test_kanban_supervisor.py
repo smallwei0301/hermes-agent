@@ -1184,3 +1184,173 @@ def test_cli_diagnostics_json_includes_supervisor_delivery(
     assert len(supervisor_diags) == 1
     assert supervisor_diags[0]["data"]["source_event_kind"] == "blocked"
     assert supervisor_diags[0]["data"]["action_task_id"] is None
+
+
+def test_scoped_materialize_and_claim_ignore_historical_pending_backlog(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "kanban.db"
+    kb.init_db(db)
+    with kb.connect_closing(db) as conn:
+        source_id = kb.create_task(conn, title="external gate", assignee="ava")
+        other_id = kb.create_task(conn, title="historical exception", assignee="ava")
+        historical_id = _event(
+            conn,
+            other_id,
+            "blocked",
+            {"kind": "needs_input", "reason": "historical backlog"},
+        )
+        too_old_id = _event(
+            conn,
+            source_id,
+            "external_gate_terminal",
+            {"route": "tp-v4-external-gate-canary", "decision": "HOLD"},
+        )
+        expected_id = _event(
+            conn,
+            source_id,
+            "external_gate_terminal",
+            {"route": "tp-v4-external-gate-canary", "decision": "HOLD"},
+        )
+        with kb.write_txn(conn):
+            malformed_insert = conn.execute(
+                "INSERT INTO task_events(task_id, run_id, kind, payload, created_at) "
+                "VALUES (?, NULL, 'external_gate_terminal', '{', 1)",
+                (source_id,),
+            )
+            assert malformed_insert.lastrowid is not None
+            malformed_id = int(malformed_insert.lastrowid)
+        wrong_route_id = _event(
+            conn,
+            source_id,
+            "external_gate_terminal",
+            {"route": "another-route", "decision": "HOLD"},
+        )
+        scope = sup.ExceptionSupervisorScope(
+            board="tour-platform",
+            event_kind="external_gate_terminal",
+            task_id=source_id,
+            min_event_id=expected_id,
+            route="tp-v4-external-gate-canary",
+        )
+
+        assert (
+            sup.materialize_exception_actions(
+                conn,
+                consumer_id="ava:v4-scoped",
+                now=100,
+                scope=scope,
+            )
+            == 1
+        )
+        scoped_rows = conn.execute(
+            "SELECT event_id FROM task_event_actions "
+            "WHERE consumer_id = ? ORDER BY event_id",
+            ("ava:v4-scoped",),
+        ).fetchall()
+        assert [int(row["event_id"]) for row in scoped_rows] == [expected_id]
+
+        # Model a contaminated consumer that already has pending rows from the
+        # broad historical scan.  Scoped claim must skip all of them.
+        assert (
+            sup.materialize_exception_actions(
+                conn, consumer_id="ava:contaminated", now=100
+            )
+            == 5
+        )
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_event_actions SET state = 'leased', attempts = 1, "
+                "lease_owner = 'old-owner', lease_expires = 100 "
+                "WHERE consumer_id = ? AND event_id = ?",
+                ("ava:contaminated", historical_id),
+            )
+        handled: list[int] = []
+        action = sup.run_exception_supervisor_once(
+            conn,
+            consumer_id="ava:contaminated",
+            lease_owner="gateway:ava:scoped",
+            handler=lambda claimed, _event_row, _key: handled.append(
+                claimed.event_id
+            )
+            or "review-card",
+            now=101,
+            scope=scope,
+        )
+
+        assert action is not None and action.event_id == expected_id
+        assert handled == [expected_id]
+        rows = conn.execute(
+            "SELECT event_id, state, attempts FROM task_event_actions "
+            "WHERE consumer_id = ? ORDER BY event_id",
+            ("ava:contaminated",),
+        ).fetchall()
+        states = {
+            int(row["event_id"]): (str(row["state"]), int(row["attempts"]))
+            for row in rows
+        }
+
+    assert states[expected_id] == ("leased", 1)
+    assert states[historical_id] == ("leased", 1)
+    assert states[too_old_id] == ("pending", 0)
+    assert states[malformed_id] == ("pending", 0)
+    assert states[wrong_route_id] == ("pending", 0)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {
+            "board": " tour-platform",
+            "event_kind": "external_gate_terminal",
+            "task_id": "t_source",
+            "min_event_id": 1,
+            "route": "tp-v4-external-gate-canary",
+        },
+        {
+            "board": "tour-platform",
+            "event_kind": "external_gate_terminal",
+            "task_id": "t_source",
+            "min_event_id": 0,
+            "route": "tp-v4-external-gate-canary",
+        },
+        {
+            "board": "tour-platform",
+            "event_kind": "not-an-exception",
+            "task_id": "t_source",
+            "min_event_id": 1,
+            "route": "tp-v4-external-gate-canary",
+        },
+    ],
+)
+def test_exception_supervisor_scope_rejects_missing_or_malformed_values(
+    kwargs: dict,
+) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        sup.ExceptionSupervisorScope(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        {
+            "board": "tour-platform",
+            "event_kind": "external_gate_terminal",
+            "task_id": "t_source",
+            "min_event_id": 1,
+        },
+        {
+            "board": "tour-platform",
+            "event_kind": "external_gate_terminal",
+            "task_id": "t_source",
+            "min_event_id": 1,
+            "route": "tp-v4-external-gate-canary",
+            "board_typo": "default",
+        },
+    ],
+)
+def test_exception_supervisor_scope_config_requires_exact_key_set(raw) -> None:
+    with pytest.raises(ValueError):
+        sup.ExceptionSupervisorScope.from_config(raw)

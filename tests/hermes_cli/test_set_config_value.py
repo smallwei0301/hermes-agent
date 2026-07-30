@@ -844,6 +844,11 @@ class TestValidateConfigKey:
         "platforms.discord.enabled",
         "gateway.platforms.my_platform.extra.token",
         "approvals.mode",
+        "kanban.exception_supervisor_scope.board",
+        "kanban.exception_supervisor_scope.event_kind",
+        "kanban.exception_supervisor_scope.task_id",
+        "kanban.exception_supervisor_scope.min_event_id",
+        "kanban.exception_supervisor_scope.route",
     ])
     def test_known_keys_pass(self, key):
         from hermes_cli.config import _validate_config_key

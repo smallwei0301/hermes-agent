@@ -998,11 +998,19 @@ def _read_claude_code_credentials_from_keychain() -> Optional[Dict[str, Any]]:
 
 
 def _read_claude_code_credentials_from_file() -> Optional[Dict[str, Any]]:
-    """Read Claude Code OAuth credentials from ~/.claude/.credentials.json.
+    """Read Claude Code OAuth credentials from its configured directory.
+
+    ``CLAUDE_CONFIG_DIR`` takes precedence when set. This matters for
+    cross-profile workers whose HOME is intentionally isolated from the OS
+    account that owns the shared Claude Code login.
 
     Returns dict with {accessToken, refreshToken?, expiresAt?, source} or None.
     """
-    cred_path = Path.home() / ".claude" / ".credentials.json"
+    configured_dir = str(os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+    if configured_dir:
+        cred_path = Path(configured_dir).expanduser() / ".credentials.json"
+    else:
+        cred_path = Path.home() / ".claude" / ".credentials.json"
     if not cred_path.exists():
         return None
     try:

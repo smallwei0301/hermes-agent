@@ -92,6 +92,38 @@ def test_cli_dispatch_passes_max_in_progress_from_config(isolated_kanban_home, m
     assert captured.get("max_in_progress_per_profile") == 2
 
 
+def test_ava_refuses_one_shot_dispatch_and_forced_daemon_before_claim(
+    isolated_kanban_home, monkeypatch, capsys
+):
+    """Ava's gateway-embedded dispatcher is its sole dispatch owner."""
+    from hermes_cli import kanban as kb_cli
+    from hermes_cli import kanban_db
+
+    monkeypatch.setattr(kb_cli, "get_active_profile_name", lambda: "ava")
+    monkeypatch.setattr(
+        "hermes_cli.config.load_config",
+        lambda: {"kanban": {"dispatch_in_gateway": True}},
+    )
+    called = []
+    monkeypatch.setattr(
+        kanban_db,
+        "dispatch_once",
+        lambda *_args, **_kwargs: called.append(True),
+    )
+
+    dispatch_rc = kb_cli._cmd_dispatch(
+        argparse.Namespace(dry_run=True, max=1, failure_limit=2, json=True)
+    )
+    daemon_rc = kb_cli._cmd_daemon(argparse.Namespace(force=True))
+
+    assert dispatch_rc == 2
+    assert daemon_rc == 2
+    assert called == []
+    err = capsys.readouterr().err
+    assert "refused for Ava" in err
+    assert "persistent dispatcher is the sole owner" in err
+
+
 def test_cli_dispatch_refuses_contended_singleton_before_dispatch_once(
     isolated_kanban_home, monkeypatch, capsys
 ):

@@ -2475,7 +2475,44 @@ def _cmd_tail(args: argparse.Namespace) -> int:
         return 0
 
 
+def _ava_persistent_dispatcher_only() -> bool:
+    """Refuse legacy dispatcher entrypoints for the Ava controller profile.
+
+    Ava owns the shared boards through its gateway-embedded singleton.  This
+    guard protects against stale loaded hooks, cron jobs, helper scripts, and
+    manual commands starting a competing one-shot/standalone dispatcher.
+    """
+    try:
+        profile = (get_active_profile_name() or "").strip().lower()
+        if profile != "ava":
+            return False
+        from hermes_cli.config import load_config
+
+        cfg = load_config()
+        kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
+        return bool(kanban_cfg.get("dispatch_in_gateway", True))
+    except Exception:
+        # Ava's safety boundary fails closed if profile/config resolution is
+        # uncertain; other profiles retain the legacy behavior.
+        return (os.environ.get("HERMES_PROFILE") or "").strip().lower() == "ava"
+
+
+def _reject_ava_legacy_dispatch(entrypoint: str) -> bool:
+    if not _ava_persistent_dispatcher_only():
+        return False
+    print(
+        f"hermes kanban {entrypoint}: refused for Ava — "
+        "kanban.dispatch_in_gateway=true and Ava Gateway's persistent "
+        "dispatcher is the sole owner. Leave the card ready, wait for the "
+        "next gateway tick, then verify with show/runs.",
+        file=sys.stderr,
+    )
+    return True
+
+
 def _cmd_dispatch(args: argparse.Namespace) -> int:
+    if _reject_ava_legacy_dispatch("dispatch"):
+        return 2
     # Honour kanban.default_assignee as the fallback for unassigned ready
     # tasks (#27145), kanban.max_in_progress as the global concurrency cap
     # (#33488), kanban.max_in_progress_per_profile as the per-profile
@@ -2620,6 +2657,8 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     with guidance so nobody accidentally keeps running two dispatchers
     against the same kanban.db.
     """
+    if _reject_ava_legacy_dispatch("daemon"):
+        return 2
     # --force lets power users keep the standalone loop for one more
     # release cycle. Undocumented in `--help` so nobody discovers it
     # casually — intentional.

@@ -127,6 +127,46 @@ def test_default_spawn_never_boots_the_tui(monkeypatch, tmp_path):
     assert "HERMES_TUI" not in captured["env"]
 
 
+def test_default_spawn_pins_account_claude_config_dir(monkeypatch, tmp_path):
+    """Workers must not inherit a dispatcher-isolated HOME as Claude root."""
+    root = tmp_path / ".hermes"
+    (root / "profiles" / "elias").mkdir(parents=True)
+    root.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("HOME", str(tmp_path / "dispatcher-profile-home"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+
+    from hermes_cli import kanban_db as kb
+
+    account_home = tmp_path / "account-home"
+    account_home.joinpath(".claude").mkdir(parents=True)
+    monkeypatch.setattr(
+        kb,
+        "_account_home_for_worker",
+        lambda: account_home,
+        raising=False,
+    )
+    monkeypatch.setattr(kb, "_resolve_hermes_argv", lambda: ["hermes"])
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 987654)
+    captured = {}
+
+    class FakeProc:
+        pid = 4245
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured["env"] = dict(kwargs.get("env") or {})
+        return FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    kb._default_spawn(_make_task(kb, assignee="elias"), str(workspace))
+
+    assert captured["env"]["HOME"] == str(tmp_path / "dispatcher-profile-home")
+    assert captured["env"]["CLAUDE_CONFIG_DIR"] == str(account_home / ".claude")
+
+
 def test_default_spawn_model_override_survives_real_cli_parse(monkeypatch, tmp_path):
     """The dispatcher's pre-``chat`` model flag must reach ``args.model``.
 

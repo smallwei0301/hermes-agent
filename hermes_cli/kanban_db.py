@@ -2587,6 +2587,26 @@ def repair_db(
         resolved = path.resolve()
     except OSError:
         resolved = path
+
+    # Repair mutates SQLite and may replace/checkpoint on-disk state. Once a
+    # board is permanently activated, only an explicit Writer-owner
+    # maintenance lane may do that work; a caller process must never bypass
+    # the authenticated single-writer boundary merely because this is an
+    # operator-facing command.
+    try:
+        from hermes_cli import kanban_writer as _kanban_writer
+    except ImportError:
+        _kanban_writer = None
+    if (
+        _kanban_writer is not None
+        and _kanban_writer.is_writer_required(resolved)
+        and not _kanban_writer.is_writer_owner(resolved)
+    ):
+        _kanban_writer._validate_requirement(resolved)
+        raise KanbanWorkerMaintenanceRequired(
+            f"kanban board {resolved} requires Writer-owner repair maintenance"
+        )
+
     try:
         if not resolved.exists() or resolved.stat().st_size == 0:
             return RepairResult(status="missing", db_path=resolved)
@@ -3850,6 +3870,30 @@ def _discard_owned_terminal_staged_artifacts(
             parent = parent.parent
 
 
+def _record_completion_hallucination_mutation(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    expected_run_id: int,
+    phantom_cards: list[str],
+    verified_cards: list[str],
+    summary_preview: Optional[str],
+) -> None:
+    """Persist completion-preflight evidence inside the authenticated Writer."""
+    with write_txn(conn):
+        _append_event(
+            conn,
+            task_id,
+            "completion_blocked_hallucination",
+            {
+                "phantom_cards": phantom_cards,
+                "verified_cards": verified_cards,
+                "summary_preview": summary_preview,
+            },
+            run_id=int(expected_run_id),
+        )
+
+
 def request_completion_terminal_intent(
     conn: sqlite3.Connection,
     task_id: str,
@@ -3875,22 +3919,18 @@ def request_completion_terminal_intent(
             conn, task_id, created_cards
         )
         if phantom_cards:
-            with write_txn(conn):
-                _append_event(
-                    conn,
-                    task_id,
-                    "completion_blocked_hallucination",
-                    {
-                        "phantom_cards": phantom_cards,
-                        "verified_cards": verified_cards,
-                        "summary_preview": (
-                            (summary or result or "").strip().splitlines()[0][:200]
-                            if (summary or result)
-                            else None
-                        ),
-                    },
-                    run_id=int(expected_run_id),
-                )
+            _record_completion_hallucination_mutation(
+                conn,
+                task_id,
+                expected_run_id=int(expected_run_id),
+                phantom_cards=phantom_cards,
+                verified_cards=verified_cards,
+                summary_preview=(
+                    (summary or result or "").strip().splitlines()[0][:200]
+                    if (summary or result)
+                    else None
+                ),
+            )
             raise HallucinatedCardsError(phantom_cards, task_id)
     else:
         verified_cards = []
@@ -5433,7 +5473,7 @@ def _append_event(
     and the row carries NULL.
     """
     now = int(time.time())
-    pl = json.dumps(payload, ensure_ascii=False) if payload else None
+    pl = json.dumps(payload, ensure_ascii=False) if payload is not None else None
     conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
         "VALUES (?, ?, ?, ?, ?)",
@@ -6711,11 +6751,16 @@ def _complete_task_mutation(
     else:
         verified_cards = []
 
-    if isinstance(metadata, dict) and "_staged_artifacts" in metadata:
-        raise ValueError("metadata key _staged_artifacts is reserved for Kanban internals")
-    metadata = _merge_completion_prose_artifacts(
-        conn, task_id, metadata, summary=summary, result=result,
-    )
+    if isinstance(metadata, dict):
+        metadata = dict(metadata)
+        staged_paths = _validate_staged_completion_artifacts(
+            conn,
+            task_id,
+            metadata,
+            expected_run_id=(int(expected_run_id) if expected_run_id is not None else 0),
+        )
+    else:
+        staged_paths = []
     with write_txn(conn):
         if expected_run_id is None:
             cur = conn.execute(
@@ -6757,22 +6802,14 @@ def _complete_task_mutation(
         if cur.rowcount != 1:
             return {"completed": False, "run_id": None}
         if isinstance(metadata, dict):
-            _persist_scratch_completion_artifacts(
-                conn,
-                task_id,
-                metadata,
-                expected_run_id=(
-                    int(expected_run_id) if expected_run_id is not None else 0
-                ),
-            )
-            for stored_path in metadata.pop("_staged_artifacts", []):
-                path = Path(stored_path)
+            metadata.pop("_staged_artifacts", None)
+            for path, size in staged_paths:
                 _insert_completion_attachment(
                     conn,
                     task_id,
                     filename=path.name,
                     stored_path=str(path),
-                    size=path.stat().st_size,
+                    size=size,
                     created_at=now,
                 )
         run_id = _end_run(
@@ -6870,15 +6907,42 @@ def complete_task(
     expected_run_id: Optional[int] = None,
 ) -> bool:
     """Complete through the writer, then run caller-local effects once."""
-    outcome = _complete_task_mutation(
+    if isinstance(metadata, dict) and "_staged_artifacts" in metadata:
+        raise ValueError("metadata key _staged_artifacts is reserved for Kanban internals")
+    prepared_metadata = _merge_completion_prose_artifacts(
         conn,
         task_id,
-        result=result,
+        dict(metadata) if isinstance(metadata, dict) else metadata,
         summary=summary,
-        metadata=metadata,
-        created_cards=created_cards,
-        expected_run_id=expected_run_id,
+        result=result,
     )
+    if isinstance(prepared_metadata, dict):
+        _persist_scratch_completion_artifacts(
+            conn,
+            task_id,
+            prepared_metadata,
+            expected_run_id=(int(expected_run_id) if expected_run_id is not None else 0),
+        )
+    try:
+        outcome = _complete_task_mutation(
+            conn,
+            task_id,
+            result=result,
+            summary=summary,
+            metadata=prepared_metadata,
+            created_cards=created_cards,
+            expected_run_id=expected_run_id,
+        )
+    except Exception:
+        if isinstance(prepared_metadata, dict):
+            _discard_owned_terminal_staged_artifacts(
+                task_id, prepared_metadata.get("_staged_artifacts", [])
+            )
+        raise
+    if not outcome.get("completed") and isinstance(prepared_metadata, dict):
+        _discard_owned_terminal_staged_artifacts(
+            task_id, prepared_metadata.get("_staged_artifacts", [])
+        )
     phantom_cards = outcome.get("phantom_cards")
     if isinstance(phantom_cards, list) and phantom_cards:
         raise HallucinatedCardsError(phantom_cards, task_id)
@@ -7095,6 +7159,87 @@ def _persist_scratch_completion_artifacts(
         metadata["_staged_artifacts"] = sorted(
             str(path.resolve()) for path in used_destinations
         )
+
+
+def _validate_staged_completion_artifacts(
+    conn: sqlite3.Connection,
+    task_id: str,
+    metadata: dict,
+    *,
+    expected_run_id: int,
+) -> list[tuple[Path, int]]:
+    """Validate caller-staged files before entering the Writer transaction."""
+    raw_staged = metadata.get("_staged_artifacts")
+    if raw_staged is None:
+        return []
+    if not isinstance(raw_staged, list) or not all(
+        isinstance(item, str) and item.strip() for item in raw_staged
+    ):
+        raise ArtifactPreservationError("invalid staged completion artifact list")
+
+    row = conn.execute(
+        "SELECT workspace_kind, workspace_path FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if not row or row["workspace_kind"] != "scratch" or not row["workspace_path"]:
+        raise ArtifactPreservationError("staged artifacts require a managed scratch task")
+    managed, board = _managed_scratch_path_info(
+        Path(row["workspace_path"]).expanduser()
+    )
+    if not managed:
+        raise ArtifactPreservationError("staged artifacts require a managed scratch path")
+
+    attachment_root = task_attachments_dir(task_id, board=board).resolve(strict=False)
+    allowed_root = (
+        attachment_root / f".run-{int(expected_run_id)}"
+        if int(expected_run_id) > 0
+        else attachment_root
+    ).resolve(strict=False)
+    raw_artifacts = metadata.get("artifacts")
+    if not isinstance(raw_artifacts, (list, tuple)):
+        raise ArtifactPreservationError("staged artifacts require artifact metadata")
+    declared: set[Path] = set()
+    for item in raw_artifacts:
+        if isinstance(item, str) and item.strip():
+            try:
+                declared.add(Path(item).expanduser().resolve(strict=True))
+            except OSError:
+                continue
+
+    validated: list[tuple[Path, int]] = []
+    seen: set[Path] = set()
+    for item in raw_staged:
+        candidate = Path(item).expanduser()
+        try:
+            link_stat = candidate.lstat()
+            resolved = candidate.resolve(strict=True)
+        except OSError as exc:
+            raise ArtifactPreservationError(
+                f"staged completion artifact is unavailable: {item}"
+            ) from exc
+        if stat.S_ISLNK(link_stat.st_mode) or not stat.S_ISREG(link_stat.st_mode):
+            raise ArtifactPreservationError(
+                f"staged completion artifact is not a regular file: {item}"
+            )
+        if link_stat.st_uid != os.getuid():
+            raise ArtifactPreservationError(
+                f"staged completion artifact has an unexpected owner: {item}"
+            )
+        if not resolved.is_relative_to(allowed_root) or resolved not in declared:
+            raise ArtifactPreservationError(
+                f"staged completion artifact escaped its task/run boundary: {item}"
+            )
+        if link_stat.st_size > KANBAN_ATTACHMENT_MAX_BYTES:
+            raise ArtifactPreservationError(
+                f"staged completion artifact exceeds the size limit: {item}"
+            )
+        if resolved in seen:
+            raise ArtifactPreservationError(
+                f"duplicate staged completion artifact: {item}"
+            )
+        seen.add(resolved)
+        validated.append((resolved, int(link_stat.st_size)))
+    return validated
 
 
 def _insert_completion_attachment(
@@ -8619,6 +8764,55 @@ def set_branch_name(
             "UPDATE tasks SET branch_name = ? WHERE id = ?",
             (str(branch_name), task_id),
         )
+
+
+def set_task_skills(
+    conn: sqlite3.Connection,
+    task_id: str,
+    skills: list[str],
+    *,
+    event_payload: Optional[dict] = None,
+    sanitized_event_payload: Optional[dict] = None,
+) -> bool:
+    """Atomically update selected skills through the canonical Writer.
+
+    Operational readers must not open the activated board read/write merely to
+    persist skill selection: closing such an out-of-band SQLite connection can
+    remove the live Writer's WAL/SHM pathnames. This narrow mutation keeps both
+    the task update and its audit events inside the Writer.
+    """
+    if not isinstance(skills, list) or any(
+        not isinstance(skill, str) or not skill.strip() for skill in skills
+    ):
+        raise ValueError("skills must be a list of non-empty strings")
+    if event_payload is not None and not isinstance(event_payload, dict):
+        raise ValueError("event_payload must be a dictionary")
+    if sanitized_event_payload is not None and not isinstance(
+        sanitized_event_payload, dict
+    ):
+        raise ValueError("sanitized_event_payload must be a dictionary")
+    normalized = list(dict.fromkeys(skill.strip() for skill in skills))
+    with write_txn(conn):
+        changed = conn.execute(
+            "UPDATE tasks SET skills = ? WHERE id = ?",
+            (json.dumps(normalized, ensure_ascii=False), task_id),
+        ).rowcount
+        if changed != 1:
+            return False
+        _append_event(
+            conn,
+            task_id,
+            "skills_selected",
+            {"after": normalized} if event_payload is None else event_payload,
+        )
+        if sanitized_event_payload is not None:
+            _append_event(
+                conn,
+                task_id,
+                "spawn_skills_sanitized",
+                sanitized_event_payload,
+            )
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -10410,10 +10604,22 @@ def _set_worker_pid(
     pid: int,
     *,
     worker_starttime: Optional[int] = None,
+    starttime_ticks: Optional[int] = None,
+    allow_missing_starttime: bool = False,
     expected_run_id: Optional[int] = None,
     expected_claim_lock: Optional[str] = None,
 ) -> bool:
     """Record a child PID only for the exact claimed attempt snapshot."""
+    if (
+        worker_starttime is not None
+        and starttime_ticks is not None
+        and int(worker_starttime) != int(starttime_ticks)
+    ):
+        raise ValueError("conflicting worker process starttime values")
+    if worker_starttime is None:
+        worker_starttime = starttime_ticks
+    if worker_starttime is None and not allow_missing_starttime:
+        worker_starttime = _read_proc_starttime_ticks(int(pid))
     db_path = _connection_db_path(conn)
     if expected_run_id is None or expected_claim_lock is None:
         activated = False
@@ -10480,9 +10686,6 @@ def _set_worker_pid(
             "spawned",
             {
                 "pid": int(pid),
-                "pid_starttime": (
-                    int(worker_starttime) if worker_starttime is not None else None
-                ),
                 "starttime_ticks": (
                     int(worker_starttime) if worker_starttime is not None else None
                 ),
@@ -11200,6 +11403,7 @@ def _dispatch_once_locked(
                 claimed.id,
                 exc.pid,
                 worker_starttime=None,
+                allow_missing_starttime=True,
                 expected_run_id=claimed.current_run_id,
                 expected_claim_lock=claimed.claim_lock,
             )
@@ -11382,6 +11586,7 @@ def _dispatch_once_locked(
                 claimed.id,
                 exc.pid,
                 worker_starttime=None,
+                allow_missing_starttime=True,
                 expected_run_id=claimed.current_run_id,
                 expected_claim_lock=claimed.claim_lock,
             )
@@ -11760,6 +11965,26 @@ def _capture_spawned_worker_identity(process) -> _SpawnedWorkerIdentity:
     ) from termination_error
 
 
+def _account_home_for_worker() -> Path:
+    """Return the OS account home, independent of a profile-isolated HOME.
+
+    Profile terminal backends may intentionally replace ``HOME``. Kanban
+    workers should preserve that isolation for tools, but Claude Code OAuth is
+    owned by the host account and needs a stable config-directory anchor.
+    """
+    if os.name != "nt":
+        try:
+            import pwd
+
+            return Path(pwd.getpwuid(os.getuid()).pw_dir)
+        except (ImportError, KeyError, OSError):
+            pass
+    user_profile = str(os.environ.get("USERPROFILE") or "").strip()
+    if user_profile:
+        return Path(user_profile).expanduser()
+    return Path.home()
+
+
 def _default_spawn(
     task: Task,
     workspace: str,
@@ -11795,6 +12020,15 @@ def _default_spawn(
     from gateway.session_context import _VAR_MAP
     for key in _VAR_MAP:
         env.pop(key, None)
+
+    # Profile terminal backends may isolate HOME (for example under the
+    # dispatcher's profile directory). Preserve that HOME for worker tools, but
+    # anchor Claude Code OAuth to the OS account that owns the shared login.
+    # Only pass a path — never copy token material into the child environment.
+    if not str(env.get("CLAUDE_CONFIG_DIR") or "").strip():
+        claude_config_dir = _account_home_for_worker() / ".claude"
+        if claude_config_dir.is_dir():
+            env["CLAUDE_CONFIG_DIR"] = str(claude_config_dir)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml
     # (fallback_providers, toolsets, agent settings, etc.) instead of the root

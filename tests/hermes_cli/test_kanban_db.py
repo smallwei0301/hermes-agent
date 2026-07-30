@@ -3002,8 +3002,19 @@ def test_cleanup_workspace_removes_managed_scratch_dir(kanban_home):
     assert not ws.exists(), "Hermes-managed scratch dir should be cleaned up"
 
 
-def test_complete_task_persists_scratch_artifacts_before_cleanup(kanban_home):
-    """Completion artifacts from scratch workspaces survive workspace cleanup."""
+def test_complete_task_persists_scratch_artifacts_before_cleanup(
+    kanban_home, monkeypatch
+):
+    """Completion artifacts are copied before the Writer DB transaction."""
+    original_persist = kb._persist_scratch_completion_artifacts
+
+    def persist_outside_transaction(conn, *args, **kwargs):
+        assert not conn.in_transaction
+        return original_persist(conn, *args, **kwargs)
+
+    monkeypatch.setattr(
+        kb, "_persist_scratch_completion_artifacts", persist_outside_transaction
+    )
     with kb.connect() as conn:
         t = kb.create_task(conn, title="render chart")
         task = kb.get_task(conn, t)

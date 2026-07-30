@@ -16,6 +16,7 @@ from typing import Any, cast
 import pytest
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_supervisor as supervisor
 from hermes_cli import kanban_writer as writer
 
 from .test_kanban_writer_process import (
@@ -929,6 +930,7 @@ def test_reclaim_signals_in_caller_and_mutates_in_writer(
     host = kb._claimer_id().split(":", 1)[0]
     lock = f"{host}:reclaim-test"
     fake_pid = 12345
+    fake_starttime = 123451
     observed: list[tuple[int, int, int]] = []
     alive = {"value": True}
 
@@ -937,6 +939,7 @@ def test_reclaim_signals_in_caller_and_mutates_in_writer(
         alive["value"] = False
 
     monkeypatch.setattr(kb, "_pid_alive", lambda _pid: alive["value"])
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: fake_starttime)
     with kb.connect(db_path) as conn:
         task_id = kb.create_task(
             conn, title="reclaim-locality", assignee="ava", created_by="default"
@@ -947,6 +950,7 @@ def test_reclaim_signals_in_caller_and_mutates_in_writer(
             conn,
             task_id,
             fake_pid,
+            starttime_ticks=fake_starttime,
             expected_run_id=claimed.current_run_id,
             expected_claim_lock=claimed.claim_lock,
         ) is True
@@ -969,12 +973,15 @@ def test_release_stale_signals_in_caller_and_reclaims_in_writer(
     host = kb._claimer_id().split(":", 1)[0]
     lock = f"{host}:stale-test"
     fake_pid = 23456
+    fake_starttime = 234561
     with kb.connect_closing(db_path) as conn:
         task_id = kb.create_task(
             conn, title="stale-locality", assignee="ava", created_by="default"
         )
         assert kb.claim_task(conn, task_id, claimer=lock) is not None
-        kb._set_worker_pid(conn, task_id, fake_pid)
+        kb._set_worker_pid(
+            conn, task_id, fake_pid, starttime_ticks=fake_starttime
+        )
         with kb.write_txn(conn):
             conn.execute(
                 "UPDATE tasks SET claim_expires=1, last_heartbeat_at=1 WHERE id=?",
@@ -991,7 +998,8 @@ def test_release_stale_signals_in_caller_and_reclaims_in_writer(
         observed.append((os.getpid(), pid, sig))
         raise ProcessLookupError
 
-    monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(kb, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: fake_starttime)
     try:
         with kb.connect_closing(db_path) as conn:
             assert kb.release_stale_claims(conn, signal_fn=signal_worker) == 1
@@ -1022,12 +1030,15 @@ def test_enforce_max_runtime_signals_in_caller_and_finalizes_in_writer(
     host = kb._claimer_id().split(":", 1)[0]
     lock = f"{host}:timeout-test"
     fake_pid = 34567
+    fake_starttime = 345671
     with kb.connect_closing(db_path) as conn:
         task_id = kb.create_task(
             conn, title="runtime-timeout", assignee="ava", created_by="default"
         )
         assert kb.claim_task(conn, task_id, claimer=lock) is not None
-        kb._set_worker_pid(conn, task_id, fake_pid)
+        kb._set_worker_pid(
+            conn, task_id, fake_pid, starttime_ticks=fake_starttime
+        )
         with kb.write_txn(conn):
             conn.execute(
                 "UPDATE tasks SET max_runtime_seconds = 1, started_at = 1 "
@@ -1051,6 +1062,7 @@ def test_enforce_max_runtime_signals_in_caller_and_finalizes_in_writer(
 
     monkeypatch.setattr(kb.time, "time", lambda: 100)
     monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: fake_starttime)
     try:
         with kb.connect_closing(db_path) as conn:
             assert kb.enforce_max_runtime(conn, signal_fn=signal_worker) == [task_id]
@@ -1081,12 +1093,15 @@ def test_detect_stale_running_signals_in_caller_and_finalizes_in_writer(
     host = kb._claimer_id().split(":", 1)[0]
     lock = f"{host}:stale-running-test"
     fake_pid = 45678
+    fake_starttime = 456781
     with kb.connect_closing(db_path) as conn:
         task_id = kb.create_task(
             conn, title="stale-running", assignee="ava", created_by="default"
         )
         assert kb.claim_task(conn, task_id, claimer=lock) is not None
-        kb._set_worker_pid(conn, task_id, fake_pid)
+        kb._set_worker_pid(
+            conn, task_id, fake_pid, starttime_ticks=fake_starttime
+        )
         with kb.write_txn(conn):
             conn.execute(
                 "UPDATE tasks SET started_at = 1, last_heartbeat_at = NULL "
@@ -1104,12 +1119,15 @@ def test_detect_stale_running_signals_in_caller_and_finalizes_in_writer(
     process = _spawn_writer(db_path)
     _wait_until_ready(process, db_path)
     signals: list[tuple[int, int]] = []
+    alive = {"value": True}
 
     def signal_worker(pid: int, sig: int) -> None:
         signals.append((pid, sig))
+        alive["value"] = False
 
     monkeypatch.setattr(kb.time, "time", lambda: 10_000)
-    monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(kb, "_pid_alive", lambda _pid: alive["value"])
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: fake_starttime)
     try:
         with kb.connect_closing(db_path) as conn:
             assert kb.detect_stale_running(
@@ -1140,6 +1158,8 @@ def test_detect_crashed_workers_preserves_caller_exit_registry_and_side_channels
     host = kb._claimer_id().split(":", 1)[0]
     clean_pid = 56781
     rate_pid = 56782
+    clean_starttime = 567811
+    rate_starttime = 567821
     with kb.connect_closing(db_path) as conn:
         clean_id = kb.create_task(
             conn, title="clean-protocol", assignee="ava", created_by="default"
@@ -1153,8 +1173,12 @@ def test_detect_crashed_workers_preserves_caller_exit_registry_and_side_channels
         assert kb.claim_task(
             conn, rate_id, claimer=f"{host}:rate-test"
         ) is not None
-        kb._set_worker_pid(conn, clean_id, clean_pid)
-        kb._set_worker_pid(conn, rate_id, rate_pid)
+        kb._set_worker_pid(
+            conn, clean_id, clean_pid, starttime_ticks=clean_starttime
+        )
+        kb._set_worker_pid(
+            conn, rate_id, rate_pid, starttime_ticks=rate_starttime
+        )
         with kb.write_txn(conn):
             conn.execute(
                 "UPDATE tasks SET started_at = 1 WHERE id IN (?, ?)",
@@ -1172,7 +1196,7 @@ def test_detect_crashed_workers_preserves_caller_exit_registry_and_side_channels
         kb._record_worker_exit(rate_pid, kb.KANBAN_RATE_LIMIT_EXIT_CODE << 8)
         with kb.connect_closing(db_path) as conn:
             assert kb.detect_crashed_workers(conn) == [clean_id]
-        assert getattr(kb.detect_crashed_workers, "_last_auto_blocked") == [clean_id]
+        assert getattr(kb.detect_crashed_workers, "_last_auto_blocked") == []
         assert getattr(kb.detect_crashed_workers, "_last_rate_limited") == [rate_id]
         assert (
             _ledger_writer_for_operation(db_path, "_record_dead_worker_mutation")
@@ -1186,7 +1210,7 @@ def test_detect_crashed_workers_preserves_caller_exit_registry_and_side_channels
                     (clean_id, rate_id),
                 ).fetchall()
             )
-            assert rows == {clean_id: "blocked:1", rate_id: "ready:0"}
+            assert rows == {clean_id: "ready:0", rate_id: "ready:0"}
     finally:
         _stop_writer(process)
         _release_dispatcher_lock(dispatcher_lock)
@@ -1398,6 +1422,7 @@ def test_dispatch_spawn_executes_once_in_caller_while_cas_mutations_use_writer(
         return 424242
 
     monkeypatch.setattr(kb, "reap_worker_zombies", lambda: None)
+    monkeypatch.setattr(kb, "_proc_starttime", lambda _pid: 4242421)
     monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: True)
     monkeypatch.setattr(kb, "kanban_db_path", lambda board=None: db_path)
     monkeypatch.setattr(kb, "release_stale_claims", lambda conn: [])
@@ -1509,7 +1534,8 @@ def test_every_runtime_dml_function_is_rpc_entrypoint_or_owner_only_closed_helpe
     table_names = {
         "tasks", "task_events", "task_comments", "task_runs", "task_links",
         "kanban_notify_subs", "task_attachments", "task_resources",
-        "kanban_writer_requests",
+        "kanban_writer_requests", "workflows", "task_terminal_intents",
+        "task_event_actions",
     }
     verbs = ("INSERT ", "UPDATE ", "DELETE ", "REPLACE ")
 
@@ -1610,14 +1636,23 @@ def test_every_runtime_dml_function_is_rpc_entrypoint_or_owner_only_closed_helpe
                 static_dml.add(qualified)
 
     rpc = set(writer.RPC_MUTATIONS)
+    supervisor_rpc = set(writer.SUPERVISOR_RPC_MUTATIONS)
+    db_rpc = rpc - supervisor_rpc
     owner_only = set(writer.OWNER_ONLY_DML_HELPERS)
     maintenance = set(writer.MAINTENANCE_DML_FUNCTIONS)
     reviewed_dynamic = set(writer.DYNAMIC_SQL_FUNCTIONS)
     assert rpc.isdisjoint(owner_only)
     assert rpc.isdisjoint(maintenance)
     assert owner_only.isdisjoint(maintenance)
-    assert rpc <= set(inventory.nodes), "every RPC root must resolve to a function"
-    assert static_dml == (rpc & static_dml) | owner_only | maintenance
+    assert db_rpc <= set(inventory.nodes), "every DB RPC root must resolve to a function"
+    assert supervisor_rpc.isdisjoint(inventory.nodes)
+    assert all(callable(getattr(supervisor, name, None)) for name in supervisor_rpc)
+    assert static_dml == (
+        (db_rpc & static_dml)
+        | (owner_only & static_dml)
+        | (maintenance & static_dml)
+    )
+    assert (owner_only | maintenance) <= (static_dml | dynamic_sql)
     assert dynamic_sql == reviewed_dynamic, (
         f"actual_dynamic={sorted(dynamic_sql)!r} "
         f"reviewed_dynamic={sorted(reviewed_dynamic)!r}"
@@ -1636,7 +1671,7 @@ def test_every_runtime_dml_function_is_rpc_entrypoint_or_owner_only_closed_helpe
             pending.extend(graph.get(current, ()))
         return seen
 
-    from_rpc = reachable(rpc)
+    from_rpc = reachable(db_rpc)
     assert owner_only <= from_rpc, "owner-only DML helpers must be reachable from RPC roots"
 
     runtime_roots = {

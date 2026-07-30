@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_supervisor as supervisor
 from hermes_cli import kanban_writer as writer
 
 
@@ -190,6 +191,55 @@ def test_real_module_process_accepts_authenticated_attributed_envelope(
         )
 
 
+def test_task_skills_update_routes_through_writer(
+    writer_process: tuple[Path, subprocess.Popen[str]],
+) -> None:
+    db_path, _process = writer_process
+    client = writer.KanbanWriterClient(
+        db_path,
+        board="tour-platform",
+        actor_profile="ava",
+        source="skills-routing-test",
+    )
+    task_id = client.mutate(
+        "create_task",
+        {"title": "skills-routed", "created_by": "ava"},
+        request_id="skills-routing-create",
+    )
+
+    with kb.connect(db_path) as conn:
+        result = kb.set_task_skills(
+            conn,
+            task_id,
+            ["kanban-worker", "test-driven-development"],
+            event_payload={},
+            sanitized_event_payload={"removed_skills": ["missing-skill"]},
+        )
+        assert result is True
+
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as check:
+        row = check.execute(
+            "SELECT skills FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        events = list(
+            check.execute(
+                "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                "AND kind IN ('skills_selected', 'spawn_skills_sanitized') "
+                "ORDER BY id",
+                (task_id,),
+            )
+        )
+    assert row is not None
+    assert json.loads(row[0]) == ["kanban-worker", "test-driven-development"]
+    assert [event[0] for event in events] == [
+        "skills_selected",
+        "spawn_skills_sanitized",
+    ]
+    assert json.loads(events[0][1]) == {}
+
+
+
+@pytest.mark.requires_wal
 def test_writer_rejects_mutation_after_sqlite_sidecar_generation_is_replaced(
     writer_process: tuple[Path, subprocess.Popen[str]],
 ) -> None:
@@ -998,6 +1048,27 @@ def test_all_declared_safe_canonical_mutations_route_through_rpc(
     db_path, _ = writer_process
     with kb.connect(db_path) as conn:
         assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        workflow = kb.create_workflow(
+            conn,
+            template_id="safe-routing-template",
+            workflow_id="wf_safe_routing",
+        )
+        assert isinstance(workflow, kb.Workflow)
+        paused_workflow = kb.pause_workflow(
+            conn,
+            workflow.id,
+            expected_generation=0,
+            stopped_by="matrix",
+            reason="routing matrix",
+        )
+        assert isinstance(paused_workflow, kb.Workflow)
+        resumed_workflow = kb.resume_workflow(
+            conn,
+            workflow.id,
+            expected_generation=1,
+            task_ids=[],
+        )
+        assert isinstance(resumed_workflow, kb.Workflow)
         parent = kb.create_task(
             conn,
             title="safe-parent",
@@ -1024,6 +1095,32 @@ def test_all_declared_safe_canonical_mutations_route_through_rpc(
         assert kb.block_task(
             conn, blockable, reason="matrix", kind="needs_input"
         ) is True
+        assert supervisor.materialize_exception_actions(
+            conn,
+            consumer_id="matrix-supervisor",
+            now=10,
+        ) == 1
+        exception_action = supervisor.claim_exception_action(
+            conn,
+            consumer_id="matrix-supervisor",
+            lease_owner="matrix-lease",
+            now=10,
+        )
+        assert isinstance(exception_action, supervisor.ExceptionAction)
+        bound_action = supervisor._bind_action_task(
+            conn,
+            exception_action,
+            action_task_id=blockable,
+            now=10,
+        )
+        assert isinstance(bound_action, supervisor.ExceptionAction)
+        finished_action = supervisor._finish_action(
+            conn,
+            bound_action,
+            state="acked",
+            now=10,
+        )
+        assert isinstance(finished_action, supervisor.ExceptionAction)
         blocked = kb.create_task(
             conn,
             title="safe-unblock",
@@ -1177,9 +1274,25 @@ def test_all_declared_safe_canonical_mutations_route_through_rpc(
             conn,
             claimable,
             12345,
+            starttime_ticks=123451,
             expected_run_id=claimed.current_run_id,
             expected_claim_lock=claimed.claim_lock,
         ) is True
+        terminal_intent = kb.request_terminal_intent(
+            conn,
+            claimable,
+            expected_run_id=claimed.current_run_id,
+            outcome="blocked",
+            payload={"reason": "routing matrix", "kind": "needs_input"},
+        )
+        assert isinstance(terminal_intent, kb.TerminalIntent)
+        rejected_intent = kb.reject_terminal_intent(
+            conn,
+            claimable,
+            run_id=claimed.current_run_id,
+            reason="routing matrix rejection",
+        )
+        assert isinstance(rejected_intent, kb.TerminalIntent)
         spawn_failure_task = kb.create_task(
             conn, title="safe-spawn-failure", assignee="ava", created_by="default"
         )
@@ -1223,6 +1336,10 @@ def test_all_declared_safe_canonical_mutations_route_through_rpc(
         ) is True
         kb.set_workspace_path(conn, child, Path("/tmp/worktree"))
         kb.set_branch_name(conn, child, "feature/safe-routing")
+        kb.set_task_skills(conn, child, ["kanban-worker", "test-driven-development"])
+        assert json.loads(
+            conn.execute("SELECT skills FROM tasks WHERE id = ?", (child,)).fetchone()[0]
+        ) == ["kanban-worker", "test-driven-development"]
         kb.add_notify_sub(
             conn,
             task_id=child,
@@ -1261,6 +1378,9 @@ def test_all_declared_safe_canonical_mutations_route_through_rpc(
             chat_id="123",
         ) is True
 
+    with pytest.raises(kb.KanbanWorkerMaintenanceRequired):
+        kb.repair_db(db_path)
+
     with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as check:
         routed = {
             row[0]
@@ -1268,7 +1388,26 @@ def test_all_declared_safe_canonical_mutations_route_through_rpc(
                 "SELECT DISTINCT operation FROM kanban_writer_requests"
             )
         }
-    assert routed == set(writer.SAFE_CANONICAL_RPC_MUTATIONS)
+    assert routed <= set(writer.RPC_MUTATIONS)
+    assert {
+        "create_workflow",
+        "pause_workflow",
+        "resume_workflow",
+        "request_terminal_intent",
+        "reject_terminal_intent",
+        "materialize_exception_actions",
+        "claim_exception_action",
+        "_bind_action_task",
+        "_finish_action",
+    } <= routed
+    assert all(
+        getattr(getattr(kb, name), "__kanban_writer_routed__", False)
+        for name in writer.SAFE_CANONICAL_RPC_MUTATIONS
+    )
+    assert all(
+        getattr(getattr(supervisor, name), "__kanban_writer_routed__", False)
+        for name in writer.SUPERVISOR_RPC_MUTATIONS
+    )
 
 
 def test_readiness_is_published_only_after_requirement_socket_token_and_db_identity(

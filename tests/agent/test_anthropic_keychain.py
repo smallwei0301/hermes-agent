@@ -152,6 +152,34 @@ class TestReadClaudeCodeCredentialsPriority:
         assert creds["accessToken"] == "json-fallback-token"
         assert creds["source"] == "claude_code_credentials_file"
 
+    def test_json_reader_honors_claude_config_dir_when_home_is_profile_local(
+        self, tmp_path, monkeypatch
+    ):
+        """Cross-profile Kanban dispatchers may have an isolated HOME."""
+        config_dir = tmp_path / "shared-claude"
+        config_dir.mkdir()
+        config_dir.joinpath(".credentials.json").write_text(
+            json.dumps({
+                "claudeAiOauth": {
+                    "accessToken": "config-dir-token",
+                    "refreshToken": "config-dir-refresh",
+                    "expiresAt": 9_999_999_999_999,
+                }
+            }),
+            encoding="utf-8",
+        )
+        isolated_home = tmp_path / "profile-home"
+        isolated_home.mkdir()
+        monkeypatch.setattr("agent.anthropic_adapter.Path.home", lambda: isolated_home)
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+
+        with patch("agent.anthropic_adapter.platform.system", return_value="Linux"):
+            creds = read_claude_code_credentials()
+
+        assert creds is not None
+        assert creds["accessToken"] == "config-dir-token"
+        assert creds["source"] == "claude_code_credentials_file"
+
     def test_returns_none_when_neither_keychain_nor_json_has_creds(self, tmp_path, monkeypatch):
         """No credentials anywhere — must return None cleanly."""
         monkeypatch.setattr("agent.anthropic_adapter.Path.home", lambda: tmp_path)

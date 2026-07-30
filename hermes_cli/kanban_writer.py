@@ -43,6 +43,7 @@ if __name__ == "__main__":
     sys.modules.setdefault("hermes_cli.kanban_writer", sys.modules[__name__])
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_supervisor as supervisor
 
 PROTOCOL_VERSION = 2
 MAX_FRAME_BYTES = 1024 * 1024
@@ -140,6 +141,7 @@ RPC_MUTATIONS = (
     "delete_task",
     "set_workspace_path",
     "set_branch_name",
+    "set_task_skills",
     "schedule_task",
     "heartbeat_worker",
     "_set_worker_pid",
@@ -156,8 +158,36 @@ RPC_MUTATIONS = (
     "advance_notify_cursor",
     "rewind_notify_cursor",
     "gc_events",
+    "set_model_override",
+    "create_workflow",
+    "pause_workflow",
+    "resume_workflow",
+    "request_terminal_intent",
+    "_record_completion_hallucination_mutation",
+    "reject_terminal_intent",
+    "mark_terminal_intent_quiesced",
+    "finalize_terminal_intent",
+    "_reject_reused_terminal_identity",
+    "materialize_exception_actions",
+    "claim_exception_action",
+    "_finish_action",
+    "_bind_action_task",
+    "mark_supervision_started",
+    "ack_supervision_action",
+)
+SUPERVISOR_RPC_MUTATIONS = (
+    "materialize_exception_actions",
+    "claim_exception_action",
+    "_finish_action",
+    "_bind_action_task",
+    "mark_supervision_started",
+    "ack_supervision_action",
 )
 DISPATCHER_MAINTENANCE_RPC_MUTATIONS = (
+    "materialize_exception_actions",
+    "claim_exception_action",
+    "_finish_action",
+    "_bind_action_task",
     "_assign_default_assignee",
     "_dispatch_claim_review_task_mutation",
     "_dispatch_claim_task_mutation",
@@ -189,11 +219,19 @@ OWNER_ONLY_DML_HELPERS = (
     "_synthesize_ended_run",
     "_record_task_failure",
     "_clear_failure_counter",
+    "_finalize_blocked_terminal_intent_locked",
+    "_insert_completion_attachment",
+    "_inherit_notify_subs",
 )
-MAINTENANCE_DML_FUNCTIONS = ("_migrate_add_optional_columns",)
+MAINTENANCE_DML_FUNCTIONS = (
+    "_migrate_add_optional_columns",
+    "_attempt_index_reindex_repair",
+)
 DYNAMIC_SQL_FUNCTIONS = (
+    "_attempt_index_reindex_repair",
     "_execute_boundary_with_retry",
     "_find_missing_parents",
+    "_inherit_notify_subs",
     "_rebuild_drifted_tables",
     "_scan_prose_for_phantom_ids",
     "_sqlite_connect",
@@ -206,6 +244,7 @@ DYNAMIC_SQL_FUNCTIONS = (
     "latest_summaries",
     "list_runs",
     "list_tasks",
+    "resume_workflow",
     "schedule_task",
     "specify_triage_task",
     "unseen_events_for_sub",
@@ -256,12 +295,23 @@ SAFE_CANONICAL_RPC_MUTATIONS = (
     "edit_completed_task_result",
     "set_workspace_path",
     "set_branch_name",
+    "set_task_skills",
     "schedule_task",
     "add_notify_sub",
     "remove_notify_sub",
     "claim_unseen_events_for_sub",
     "advance_notify_cursor",
     "rewind_notify_cursor",
+    "set_model_override",
+    "create_workflow",
+    "pause_workflow",
+    "resume_workflow",
+    "request_terminal_intent",
+    "_record_completion_hallucination_mutation",
+    "reject_terminal_intent",
+    "mark_terminal_intent_quiesced",
+    "finalize_terminal_intent",
+    "_reject_reused_terminal_identity",
 )
 
 
@@ -345,15 +395,24 @@ def route_canonical_mutation(function: Callable[..., Any]) -> Callable[..., Any]
     return routed
 
 
-def install_safe_canonical_routes(module: Any) -> None:
-    """Install the explicitly reviewed Task 3A wrappers exactly once."""
-    for name in SAFE_CANONICAL_RPC_MUTATIONS:
+def _install_routes(module: Any, operation_names: tuple[str, ...]) -> None:
+    for name in operation_names:
         function = getattr(module, name)
         if getattr(function, "__kanban_writer_routed__", False):
             continue
         routed = route_canonical_mutation(function)
         setattr(routed, "__kanban_writer_routed__", True)
         setattr(module, name, routed)
+
+
+def install_safe_canonical_routes(module: Any) -> None:
+    """Install the explicitly reviewed canonical wrappers exactly once."""
+    _install_routes(module, SAFE_CANONICAL_RPC_MUTATIONS)
+
+
+def install_supervisor_routes(module: Any) -> None:
+    """Install authenticated routes for exception-supervisor state mutations."""
+    _install_routes(module, SUPERVISOR_RPC_MUTATIONS)
 
 
 def _resolved(db_path: Path | str) -> Path:
@@ -532,7 +591,15 @@ def encode_value(value: Any) -> Any:
             "$type": "dict",
             "value": [[key, encode_value(item)] for key, item in value.items()],
         }
-    classes = (kb.Task, kb.Run, kb.Attachment, kb.Event)
+    classes = (
+        kb.Task,
+        kb.Run,
+        kb.Attachment,
+        kb.Event,
+        kb.Workflow,
+        kb.TerminalIntent,
+        supervisor.ExceptionAction,
+    )
     if dataclasses.is_dataclass(value) and type(value) in classes:
         return {
             "$type": type(value).__name__,
@@ -611,7 +678,18 @@ def _decode_value(value: Any, *, depth: int, budget: _DecodeBudget) -> Any:
                 pair[1], depth=depth + 1, budget=budget
             )
         return result
-    classes = {item.__name__: item for item in (kb.Task, kb.Run, kb.Attachment, kb.Event)}
+    classes = {
+        item.__name__: item
+        for item in (
+            kb.Task,
+            kb.Run,
+            kb.Attachment,
+            kb.Event,
+            kb.Workflow,
+            kb.TerminalIntent,
+            supervisor.ExceptionAction,
+        )
+    }
     cls = classes.get(tag)
     if cls is not None:
         fields = _decode_value(body, depth=depth + 1, budget=budget)
@@ -1012,6 +1090,7 @@ class KanbanWriterService:
         self._owner_handle: Any | None = None
         self._owner_lock_acquired = False
         self._owner_lease: _WriterOwnerLease | None = None
+        self._uses_wal = False
         self._sidecar_generation: tuple[tuple[int, int], tuple[int, int]] | None = None
         self._sidecar_generation_lost = False
 
@@ -1071,6 +1150,8 @@ class KanbanWriterService:
         return generation
 
     def _require_sidecar_generation(self) -> None:
+        if not self._uses_wal:
+            return
         expected = self._sidecar_generation
         try:
             current = self._capture_sidecar_generation()
@@ -1084,6 +1165,8 @@ class KanbanWriterService:
             )
 
     def _checkpoint_before_ack(self, conn: sqlite3.Connection) -> None:
+        if not self._uses_wal:
+            return
         self._require_sidecar_generation()
         try:
             checkpoint = conn.execute("PRAGMA wal_checkpoint(FULL)").fetchone()
@@ -1162,7 +1245,10 @@ class KanbanWriterService:
             operation = request["operation"]
             if operation not in RPC_MUTATIONS:
                 raise WriterProtocolError(f"operation is not registered: {operation}")
-            function = getattr(kb, operation, None)
+            operation_module = (
+                supervisor if operation in SUPERVISOR_RPC_MUTATIONS else kb
+            )
+            function = getattr(operation_module, operation, None)
             if not callable(function):
                 raise WriterProtocolError(f"unknown writer operation: {operation}")
             payload = decode_value(request["payload"])
@@ -1254,7 +1340,12 @@ class KanbanWriterService:
             with _service_writer_owner(self, owner_handle):
                 active_conn = kb.connect(self.db_path)
                 conn = active_conn
-                self._sidecar_generation = self._capture_sidecar_generation()
+                journal_row = active_conn.execute("PRAGMA journal_mode").fetchone()
+                journal_mode = str(journal_row[0] if journal_row else "").strip().lower()
+                self._uses_wal = journal_mode == "wal"
+                self._sidecar_generation = (
+                    self._capture_sidecar_generation() if self._uses_wal else None
+                )
                 token = secrets.token_urlsafe(48)
                 token_path = writer_token_path(self.db_path)
                 _validate_replaceable_private_artifact(token_path, label="token")
@@ -1310,8 +1401,9 @@ class KanbanWriterService:
         finally:
             unsafe_sidecar_generation = self._sidecar_generation_lost
             if conn is not None and not unsafe_sidecar_generation:
-                with contextlib.suppress(sqlite3.Error):
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                if self._uses_wal:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 conn.close()
             if listener is not None:
                 listener.close()
@@ -1321,6 +1413,7 @@ class KanbanWriterService:
             self._owner_lock_acquired = False
             self._owner_handle = None
             self._owner_lease = None
+            self._uses_wal = False
             self._sidecar_generation = None
             owner_handle.close()
             if unsafe_sidecar_generation:
@@ -1653,6 +1746,7 @@ def install_legacy_lock_tombstone(
 # connection, while writer-owner execution sees the same wrapped objects and
 # takes the local owner branch without recursive RPC.
 install_safe_canonical_routes(kb)
+install_supervisor_routes(supervisor)
 
 
 def main(argv: list[str] | None = None) -> int:

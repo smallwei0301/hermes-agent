@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -125,20 +127,51 @@ def test_external_gate_envelope_field_order_is_deterministic() -> None:
     assert set(gate_module._GATE_FIELDS) == set(_gate())
 
 
-def test_external_gate_redelivery_replays_under_shuffled_envelope_order(
+def test_external_gate_redelivery_replays_across_processes(
     writer_process,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A redelivery must replay the original event, not fail closed with 503."""
-    import hashlib
-    import random
+    """Two processes with different PYTHONHASHSEED must agree byte-for-byte.
 
-    from gateway import kanban_external_gate as gate_module
+    This is the live bug, reproduced honestly. The gate dict is built by
+    iterating ``_GATE_FIELDS``; a ``set`` iterates in a stable order *within*
+    one process but a different order *between* processes, because string
+    hashing is salted by ``PYTHONHASHSEED``. GitHub's original delivery and its
+    redelivery are handled by two different gateway processes, so the Writer's
+    byte-for-byte idempotency ledger rejected the replay with
+    ``request_id was reused ... payload`` and returned 503 forever.
+
+    Shuffling the incoming envelope proves nothing (gate construction never
+    reads the envelope's order) and monkeypatching ``_GATE_FIELDS`` asserts a
+    stronger order-invariance property that the fix does not claim. Only two
+    real processes under different seeds exercise the actual failure.
+    """
+    import hashlib  # noqa: F401 - used inside the child source template
+    import subprocess
+    import sys
 
     db_path, _process = writer_process
-    monkeypatch.setattr(
-        gate_module, "_fixed_board_db_path", lambda board: Path(db_path)
+
+    child = textwrap.dedent(
+        """
+        import hashlib, json, sys
+        sys.path.insert(0, {repo!r})
+        from gateway import kanban_external_gate as gate_module
+        from pathlib import Path
+        gate_module._fixed_board_db_path = lambda board: Path({db!r})
+        ev = {envelope!r}
+        identity = {{k: ev[k] for k in
+            ("provider","route","delivery_id","repository","run_id","run_attempt")}}
+        rid = "external-gate:" + hashlib.sha256(
+            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        try:
+            print(json.dumps({{"ok": True, "result":
+                gate_module.ingest_external_gate_event(event=ev, request_id=rid)}}))
+        except Exception as exc:
+            print(json.dumps({{"ok": False, "error": f"{{type(exc).__name__}}: {{exc}}"}}))
+        """
     )
+
     client = writer.KanbanWriterClient(
         db_path,
         board="tour-platform",
@@ -156,35 +189,74 @@ def test_external_gate_redelivery_replays_under_shuffled_envelope_order(
     envelope.update(
         {"board": "tour-platform", "task_id": task_id, "actor_profile": "ava"}
     )
-    identity = {
-        key: envelope[key]
-        for key in ("provider", "route", "delivery_id", "repository", "run_id", "run_attempt")
-    }
-    request_id = "external-gate:" + hashlib.sha256(
-        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    repo_root = str(Path(__file__).resolve().parents[2])
+    source = child.format(repo=repo_root, db=str(db_path), envelope=envelope)
 
-    first = gate_module.ingest_external_gate_event(
-        event=envelope, request_id=request_id
-    )
+    def ingest(seed: str) -> dict:
+        env = dict(os.environ)
+        env["PYTHONHASHSEED"] = seed
+        env.pop("HERMES_DELEGATED_CHILD_CONTEXT", None)
+        completed = subprocess.run(
+            [sys.executable, "-c", source],
+            check=True, text=True, capture_output=True, timeout=120, env=env,
+        )
+        return json.loads(completed.stdout.strip().splitlines()[-1])
 
-    # Simulate a different gateway process: identical evidence, shuffled keys.
-    items = list(envelope.items())
-    random.Random(1337).shuffle(items)
-    shuffled = dict(items)
-    assert list(shuffled) != list(envelope)
-    replay = gate_module.ingest_external_gate_event(
-        event=shuffled, request_id=request_id
-    )
+    first = ingest("11")
+    replay = ingest("977")
 
-    assert replay == first
+    assert first["ok"], first
+    assert replay["ok"], replay
+    assert replay["result"] == first["result"]
     with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
-        count = conn.execute(
+        events = conn.execute(
             "SELECT COUNT(*) FROM task_events "
             "WHERE task_id=? AND kind='external_gate_terminal'",
             (task_id,),
         ).fetchone()[0]
-    assert count == 1
+    assert events == 1
+
+
+def test_external_gate_conflicting_evidence_still_rejected_under_same_request_id(
+    writer_process,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Determinism must not turn a genuine conflict into a silent replay."""
+    import hashlib
+
+    from gateway import kanban_external_gate as gate_module
+
+    db_path, _process = writer_process
+    monkeypatch.setattr(
+        gate_module, "_fixed_board_db_path", lambda board: Path(db_path)
+    )
+    client = writer.KanbanWriterClient(
+        db_path,
+        board="tour-platform",
+        actor_profile="ava",
+        source="github-webhook",
+    )
+    task_id = client.mutate(
+        "create_task",
+        {"title": "conflict", "initial_status": "blocked", "created_by": "ava"},
+        request_id="conflict-source-task",
+    )
+
+    envelope = dict(_gate())
+    envelope["delivery_id"] = "conflict-1"
+    envelope.update(
+        {"board": "tour-platform", "task_id": task_id, "actor_profile": "ava"}
+    )
+    request_id = "external-gate:" + hashlib.sha256(b"conflict-probe").hexdigest()
+
+    gate_module.ingest_external_gate_event(event=envelope, request_id=request_id)
+
+    tampered = dict(envelope)
+    tampered["conclusion"] = "failure"
+    with pytest.raises(writer.WriterProtocolError, match="request_id was reused"):
+        gate_module.ingest_external_gate_event(
+            event=tampered, request_id=request_id
+        )
 
 
 def test_external_gate_rejects_non_active_source_without_event(plain_db: Path) -> None:
